@@ -83,7 +83,8 @@ class H(BaseHTTPRequestHandler):
         for attempt in range(6):
             base, key = token()
             req = urllib.request.Request(base + "/chat/completions", data=payload,
-                                         headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"})
+                                         headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json",
+                                                  "User-Agent": "ple-relay/1.0"})  # Cloudflare (Groq) blocks urllib's default UA: error 1010
             try:
                 with urllib.request.urlopen(req, timeout=1800) as r:
                     ctype = r.headers.get("Content-Type", "application/json")
