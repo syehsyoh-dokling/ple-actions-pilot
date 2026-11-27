@@ -112,6 +112,7 @@ jobs:
           [ -n "$T" ] && find "$T" -type f \( -name '*.log' -o -name '*.txt' -o -name '*.json' \) -size -400k | while read f; do
             echo "---- ${f#$T}"; sed -E 's/[A-Za-z0-9_-]{30,}/<redacted>/g' "$f" | tail -40 | cut -c1-400
           done
+          echo "== relay events"; grep -vi token "$RUNNER_TEMP/relay.log" | sort | uniq -c | sort -rn | head -20
           pkill -f kaggle_proxy_relay || true
 
       - name: Upload results

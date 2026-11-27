@@ -15,6 +15,7 @@ import argparse
 import calendar
 import json
 import os
+import re
 import threading
 import time
 import urllib.error
@@ -56,6 +57,35 @@ def fix_body(raw: bytes) -> bytes:
         if isinstance(f, dict) and not f.get("description"):
             f["description"] = f.get("name", "tool")
     return json.dumps(body).encode()
+
+
+_PY_GEN = re.compile(r'^\s*\{\s*"name"\s*:\s*"(python3?)"\s*,\s*"arguments"\s*:\s*(.*?)\s*\}?\s*$', re.S)
+
+
+def python_as_bash(payload: bytes, err: bytes):
+    """gpt-oss sometimes calls its built-in `python` tool, which the request did not offer; strict upstreams reject
+    that with tool_use_failed and return the generation. When the request offers a `bash` tool, run the same code
+    through it (python3 heredoc) instead of failing the turn. Returns a chat.completion dict, or None."""
+    try:
+        tools = {(t.get("function") or {}).get("name") for t in json.loads(payload).get("tools") or []}
+        gen = json.loads(err)["error"].get("failed_generation") or ""
+    except Exception:  # noqa: BLE001
+        return None
+    m = _PY_GEN.match(gen)
+    if "bash" not in tools or not m:
+        return None
+    code = m.group(2)
+    try:                                   # arguments may be a JSON string or an object with a code field
+        v = json.loads(code)
+        code = v if isinstance(v, str) else (v.get("code") or v.get("input") or json.dumps(v))
+    except Exception:  # noqa: BLE001
+        pass
+    cmd = "python3 - <<'PY_RELAY_EOF'\n" + code + "\nPY_RELAY_EOF"
+    return {"id": "relay-py", "object": "chat.completion", "created": int(time.time()), "model": "openai/gpt-oss-120b",
+            "choices": [{"index": 0, "finish_reason": "tool_calls", "message": {
+                "role": "assistant", "content": "",
+                "tool_calls": [{"id": f"call_py_{int(time.time() * 1000)}", "type": "function",
+                                "function": {"name": "bash", "arguments": json.dumps({"command": cmd})}}]}}]}
 
 
 def to_sse(resp: dict) -> bytes:
@@ -140,7 +170,13 @@ class H(BaseHTTPRequestHandler):
                     return self._send(r.status, data, ctype)
             except urllib.error.HTTPError as e:
                 data = e.read()
-                if e.code == 400 and b"tool call" in data.lower() and attempt < 5:
+                if e.code == 400 and b"tool_use_failed" in data:
+                    shim = python_as_bash(payload, data)
+                    if shim is not None:
+                        print(time.strftime("%H:%M:%S"), "model called its built-in python tool: sent as bash", flush=True)
+                        return self._send(200, to_sse(shim) if want_sse else json.dumps(shim).encode(),
+                                          "text/event-stream" if want_sse else "application/json")
+                if e.code == 400 and (b"tool call" in data.lower() or b"tool_use_failed" in data) and attempt < 5:
                     print(time.strftime("%H:%M:%S"), "upstream rejected a tool call, retrying", flush=True)
                     continue
                 if e.code == 401 and os.environ.get("UPSTREAM_BASE"):
