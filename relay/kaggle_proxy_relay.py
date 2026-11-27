@@ -46,6 +46,11 @@ def token():
 def fix_body(raw: bytes) -> bytes:
     body = json.loads(raw)
     body["model"] = ALIASES.get(body.get("model"), body.get("model"))
+    if os.environ.get("UPSTREAM_BASE"):
+        # strict OpenAI schema upstreams (Groq) reject extra message fields such as gpt-oss's "channel"
+        keep = {"role", "content", "name", "tool_calls", "tool_call_id"}
+        body["messages"] = [{k: v for k, v in m.items() if k in keep} if isinstance(m, dict) else m
+                            for m in body.get("messages") or []]
     for t in body.get("tools") or []:
         f = t.get("function") if isinstance(t, dict) else None
         if isinstance(f, dict) and not f.get("description"):
