@@ -97,6 +97,12 @@ jobs:
           echo "wall seconds: $(( $(date +%s) - start ))"
           df -h /; free -g
           find "$GITHUB_WORKSPACE/out" -name results.json -exec cat {} \; | head -c 3000
+          echo; echo "== trial logs (attempt1, long tokens redacted)"
+          T=$(ls -d "$GITHUB_WORKSPACE"/out/attempt1/jobs/dev/*__*/ 2>/dev/null | head -1)
+          [ -n "$T" ] && find "$T" -type f \( -name '*.log' -o -name '*.txt' -o -name '*.json' \) -size -400k | while read f; do
+            echo "---- ${f#$T}"; sed -E 's/[A-Za-z0-9_-]{30,}/<redacted>/g' "$f" | tail -40 | cut -c1-400
+          done
+          pkill -f kaggle_proxy_relay || true
 
       - name: Upload results
         if: always()
