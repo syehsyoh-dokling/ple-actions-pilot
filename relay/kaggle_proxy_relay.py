@@ -27,6 +27,9 @@ _tok = {"base": None, "key": None, "exp": 0.0}
 
 
 def token():
+    # Any other OpenAI-compatible upstream (e.g. Groq): UPSTREAM_BASE=https://api.groq.com/openai/v1 + UPSTREAM_KEY
+    if os.environ.get("UPSTREAM_BASE"):
+        return os.environ["UPSTREAM_BASE"].rstrip("/"), os.environ.get("UPSTREAM_KEY", "")
     with _lock:
         if time.time() > _tok["exp"] - 600:
             from kagglesdk import KaggleClient

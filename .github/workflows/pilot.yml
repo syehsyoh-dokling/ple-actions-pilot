@@ -8,6 +8,11 @@ on:
       tasks:
         description: "comma-separated dev task ids (one job each)"
         default: "wind-diaphragm-shear,seismic-diaphragm-shear"
+      provider:
+        description: "model upstream for gpt-oss-120b"
+        type: choice
+        options: [kaggle, groq]
+        default: kaggle
 
 permissions:
   contents: read
@@ -53,7 +58,12 @@ jobs:
       - name: Start Kaggle proxy relay and gate
         env:
           KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
         run: |
+          if [ "${{ inputs.provider }}" = "groq" ]; then
+            export UPSTREAM_BASE=https://api.groq.com/openai/v1 UPSTREAM_KEY="$GROQ_API_KEY"
+          fi
+          echo "provider: ${{ inputs.provider }}"
           GK=$(python3 -c 'import secrets;print(secrets.token_hex(24))')
           echo "::add-mask::$GK"
           umask 077
