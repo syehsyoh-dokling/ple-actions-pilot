@@ -58,6 +58,26 @@ def fix_body(raw: bytes) -> bytes:
     return json.dumps(body).encode()
 
 
+def to_sse(resp: dict) -> bytes:
+    """Replay a complete chat.completion as an OpenAI chat.completion.chunk event stream."""
+    base = {"id": resp.get("id", "relay"), "object": "chat.completion.chunk", "created": resp.get("created", 0),
+            "model": resp.get("model", "")}
+    events = []
+    for ch in resp.get("choices") or []:
+        msg = ch.get("message") or {}
+        delta = {"role": "assistant", "content": msg.get("content")}
+        if msg.get("reasoning"):
+            delta["reasoning"] = msg["reasoning"]
+        if msg.get("tool_calls"):
+            delta["tool_calls"] = [dict(tc, index=i) for i, tc in enumerate(msg["tool_calls"])]
+        idx = ch.get("index", 0)
+        events.append(dict(base, choices=[{"index": idx, "delta": delta, "finish_reason": None}]))
+        events.append(dict(base, choices=[{"index": idx, "delta": {}, "finish_reason": ch.get("finish_reason")}]))
+    if resp.get("usage"):
+        events.append(dict(base, choices=[], usage=resp["usage"]))
+    return b"".join(b"data: " + json.dumps(e).encode() + b"\n\n" for e in events) + b"data: [DONE]\n\n"
+
+
 class H(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
@@ -85,6 +105,14 @@ class H(BaseHTTPRequestHandler):
             payload = fix_body(raw)
         except Exception as e:  # noqa: BLE001
             return self._send(400, json.dumps({"error": f"bad json: {e}"}).encode())
+        want_sse = False
+        if os.environ.get("UPSTREAM_BASE"):
+            # Groq validates the model's tool-call JSON server side and fails a stream mid-way when it does not
+            # parse. Ask without streaming so such a 400 can be retried, then replay the answer as an SSE stream.
+            b = json.loads(payload)
+            want_sse = bool(b.pop("stream", False))
+            b.pop("stream_options", None)
+            payload = json.dumps(b).encode()
         for attempt in range(6):
             base, key = token()
             req = urllib.request.Request(base + "/chat/completions", data=payload,
@@ -106,9 +134,17 @@ class H(BaseHTTPRequestHandler):
                             self.wfile.flush()
                         self.wfile.write(b"0\r\n\r\n")
                         return
-                    return self._send(r.status, r.read(), ctype)
+                    data = r.read()
+                    if want_sse and r.status == 200:
+                        return self._send(200, to_sse(json.loads(data)), "text/event-stream")
+                    return self._send(r.status, data, ctype)
             except urllib.error.HTTPError as e:
                 data = e.read()
+                if e.code == 400 and b"tool call" in data.lower() and attempt < 5:
+                    print(time.strftime("%H:%M:%S"), "upstream rejected a tool call, retrying", flush=True)
+                    continue
+                if e.code == 401 and os.environ.get("UPSTREAM_BASE"):
+                    return self._send(e.code, data)
                 if e.code == 401:
                     _tok["exp"] = 0          # force re-mint and retry
                     continue
