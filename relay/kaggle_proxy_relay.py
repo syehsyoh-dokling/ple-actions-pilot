@@ -1,0 +1,124 @@
+"""Local OpenAI-compatible relay to the Kaggle Model Proxy.
+
+Why: the Kaggle proxy bearer token is minted from KAGGLE_API_TOKEN and lives ~1 hour, while the PLE kit passes one
+static MODEL_API_KEY for a whole multi-day run. This relay listens on 127.0.0.1 (put the kit's Caddy gate in front of
+it), re-mints the token shortly before expiry, maps model names, and adds a "description" to any tool that lacks one
+(the proxy's gpt-oss chat template fails with "'dict object' has no attribute 'function'" otherwise).
+
+usage: python kaggle_proxy_relay.py [--port 8001]   (needs kagglesdk and KAGGLE_API_TOKEN in the environment)
+Model mapping: requests for "gpt-oss-120b" / "gpt-oss:120b" go to "openai/gpt-oss-120b"; other names pass through.
+"""
+
+from __future__ import annotations
+
+import argparse
+import calendar
+import json
+import os
+import threading
+import time
+import urllib.error
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+ALIASES = {"gpt-oss-120b": "openai/gpt-oss-120b", "gpt-oss:120b": "openai/gpt-oss-120b"}
+_lock = threading.Lock()
+_tok = {"base": None, "key": None, "exp": 0.0}
+
+
+def token():
+    with _lock:
+        if time.time() > _tok["exp"] - 600:
+            from kagglesdk import KaggleClient
+            from kagglesdk.models.types.model_proxy_api_service import ApiCreateDefaultModelProxyTokenRequest
+            with KaggleClient() as c:
+                t = c.models.model_proxy_api_client.create_default_model_proxy_token(
+                    ApiCreateDefaultModelProxyTokenRequest())
+            _tok.update(base=t.base_uri.rstrip("/") + "/openapi", key=t.token,
+                        exp=calendar.timegm(t.expiry_time.utctimetuple()))
+            print(time.strftime("%H:%M:%S"), "minted proxy token, expires", t.expiry_time, flush=True)
+        return _tok["base"], _tok["key"]
+
+
+def fix_body(raw: bytes) -> bytes:
+    body = json.loads(raw)
+    body["model"] = ALIASES.get(body.get("model"), body.get("model"))
+    for t in body.get("tools") or []:
+        f = t.get("function") if isinstance(t, dict) else None
+        if isinstance(f, dict) and not f.get("description"):
+            f["description"] = f.get("name", "tool")
+    return json.dumps(body).encode()
+
+
+class H(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, fmt, *a):  # quiet
+        pass
+
+    def _send(self, code, data: bytes, ctype="application/json"):
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_GET(self):
+        if self.path.rstrip("/").endswith("/models"):
+            data = [{"id": k, "object": "model"} for k in ALIASES] + [{"id": "openai/gpt-oss-120b", "object": "model"}]
+            return self._send(200, json.dumps({"object": "list", "data": data}).encode())
+        self._send(404, b'{"error":"not found"}')
+
+    def do_POST(self):
+        if not self.path.rstrip("/").endswith("/chat/completions"):
+            return self._send(404, b'{"error":"not found"}')
+        raw = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        try:
+            payload = fix_body(raw)
+        except Exception as e:  # noqa: BLE001
+            return self._send(400, json.dumps({"error": f"bad json: {e}"}).encode())
+        for attempt in range(6):
+            base, key = token()
+            req = urllib.request.Request(base + "/chat/completions", data=payload,
+                                         headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"})
+            try:
+                with urllib.request.urlopen(req, timeout=1800) as r:
+                    ctype = r.headers.get("Content-Type", "application/json")
+                    if "event-stream" in ctype:
+                        self.send_response(r.status)
+                        self.send_header("Content-Type", ctype)
+                        self.send_header("Transfer-Encoding", "chunked")
+                        self.end_headers()
+                        while True:
+                            chunk = r.read1(65536) if hasattr(r, "read1") else r.read(65536)
+                            if not chunk:
+                                break
+                            self.wfile.write(f"{len(chunk):x}\r\n".encode() + chunk + b"\r\n")
+                            self.wfile.flush()
+                        self.wfile.write(b"0\r\n\r\n")
+                        return
+                    return self._send(r.status, r.read(), ctype)
+            except urllib.error.HTTPError as e:
+                data = e.read()
+                if e.code == 401:
+                    _tok["exp"] = 0          # force re-mint and retry
+                    continue
+                if e.code in (429, 500, 502, 503, 504) and attempt < 5:
+                    time.sleep(10 * (attempt + 1))
+                    continue
+                return self._send(e.code, data)
+            except Exception as e:  # noqa: BLE001
+                if attempt < 5:
+                    time.sleep(10 * (attempt + 1))
+                    continue
+                return self._send(502, json.dumps({"error": f"relay: {type(e).__name__}: {e}"}).encode())
+
+
+if __name__ == "__main__":
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--port", type=int, default=8001)
+    ap.add_argument("--host", default="127.0.0.1")
+    a = ap.parse_args()
+    token()
+    print(f"relay on {a.host}:{a.port}", flush=True)
+    ThreadingHTTPServer((a.host, a.port), H).serve_forever()
