@@ -62,12 +62,19 @@ jobs:
           nohup uv run --no-project --with kagglesdk python relay/kaggle_proxy_relay.py --port 8001 > "$RUNNER_TEMP/relay.log" 2>&1 &
           docker run -d --name gate --network host --env-file "$RUNNER_TEMP/gate.env" \
             -v "$PWD/relay/Caddyfile:/etc/caddy/Caddyfile:ro" caddy:2 caddy run --config /etc/caddy/Caddyfile --adapter caddyfile
-          for i in $(seq 1 30); do curl -s -o /dev/null http://127.0.0.1:8001/v1/models && break; sleep 2; done
+          for i in $(seq 1 90); do
+            r=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8001/v1/models || true)
+            g=$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $GK" http://127.0.0.1:8090/v1/models || true)
+            [ "$r" = "200" ] && [ "$g" = "200" ] && break
+            sleep 2
+          done
+          echo "after ${i} tries: relay=$r gate=$g"
+          echo "== relay log"; sed -E 's/[A-Za-z0-9_-]{30,}/<redacted>/g' "$RUNNER_TEMP/relay.log" | tail -15
+          echo "== gate log"; docker logs gate 2>&1 | tail -5
           code=$(curl -s -o probe.json -w '%{http_code}' -m 300 -H "Authorization: Bearer $GK" -H 'Content-Type: application/json' \
             -d '{"model":"gpt-oss-120b","messages":[{"role":"user","content":"Reply with the word OK."}],"max_tokens":2000}' \
-            http://localhost:8090/v1/chat/completions)
-          echo "probe HTTP $code: $(head -c 200 probe.json | tr -d '\n')"
-          grep -v token "$RUNNER_TEMP/relay.log" | tail -5 || true
+            http://127.0.0.1:8090/v1/chat/completions || true)
+          echo "probe HTTP $code: $(head -c 300 probe.json 2>/dev/null | tr -d '\n')"
           [ "$code" = "200" ]
 
       - name: Prepare entry
