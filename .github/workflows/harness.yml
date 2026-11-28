@@ -12,9 +12,19 @@ on:
       models:
         description: "comma-separated sponsored models: gpt-oss-120b, gemini-3.8-flash, gemma-4-26b-a4b-it (Gemini API), gemma-4-26b (Kaggle GPU server)"
         default: "gpt-oss-120b,gemini-3.8-flash"
+      replay_run:
+        description: "replay: id of an earlier harness-eval run whose recorded model calls answer the harness (empty = live model)"
+        default: ""
+      replay_after:
+        description: "replay: what answers once the harness diverges from the recording (stop = no model, live = the real model)"
+        default: "stop"
+      replay_inject:
+        description: 'replay: JSON {"<call number>": <answer>} to replace chosen answers, e.g. {"40": {"reasoning_only": "Now writing script."}}'
+        default: ""
 
 permissions:
   contents: read
+  actions: read
 
 jobs:
   plan:
@@ -75,8 +85,26 @@ jobs:
           PLE_GATE_KEY: ${{ secrets.PLE_GATE_KEY }}
           GEMMA_BASE_URL: ${{ secrets.GEMMA_BASE_URL }}
           MODEL: ${{ matrix.model }}
+          TASK: ${{ matrix.task }}
+          RESULTS_KEY: ${{ secrets.RESULTS_KEY }}
+          GH_TOKEN: ${{ github.token }}
+          REPLAY_RUN: ${{ inputs.replay_run }}
+          REPLAY_AFTER: ${{ inputs.replay_after }}
+          REPLAY_INJECT: ${{ inputs.replay_inject }}
         run: |
           SERVED="$MODEL"
+          RELAY_PORT=8001
+          if [ -n "$REPLAY_RUN" ]; then
+            # model calls recorded by an earlier run of this task and model (inside its encrypted outputs)
+            mkdir -p "$RUNNER_TEMP/prev"
+            gh run download "$REPLAY_RUN" -R "$GITHUB_REPOSITORY" -n "enc-$TASK-$MODEL" -D "$RUNNER_TEMP/prev"
+            openssl enc -d -aes-256-cbc -pbkdf2 -pass env:RESULTS_KEY -in "$RUNNER_TEMP/prev/results.tgz.enc" \
+              | tar -xzf - -C "$RUNNER_TEMP/prev" out/model_calls.jsonl
+            echo "recorded calls: $(wc -l < "$RUNNER_TEMP/prev/out/model_calls.jsonl")"
+            RELAY_PORT=8002
+            if [ -n "$REPLAY_INJECT" ]; then printf '%s' "$REPLAY_INJECT"; else echo '{}'; fi > "$RUNNER_TEMP/inject.json"
+            python3 -c 'import json,sys;json.load(open(sys.argv[1]))' "$RUNNER_TEMP/inject.json"
+          fi
           case "$MODEL" in
             gpt-oss-120b) ;;                                   # Kaggle Model Proxy (Responses bridge)
             gemma-4-26b)                                       # Ollama gemma4:26b (Q4) on a Kaggle T4x2 notebook, via ngrok
@@ -90,7 +118,15 @@ jobs:
           umask 077
           echo "MODEL_API_KEY=$GK" > "$RUNNER_TEMP/gate.env"
           echo "MODEL_SERVER=127.0.0.1:8001" >> "$RUNNER_TEMP/gate.env"
-          nohup uv run --no-project --with kagglesdk python relay/kaggle_proxy_relay.py --port 8001 > "$RUNNER_TEMP/relay.log" 2>&1 &
+          if [ -z "$REPLAY_RUN" ] || [ "$REPLAY_AFTER" = "live" ]; then
+            RELAY_RECORD="$RUNNER_TEMP/model_calls.jsonl" nohup uv run --no-project --with kagglesdk \
+              python relay/kaggle_proxy_relay.py --port $RELAY_PORT > "$RUNNER_TEMP/relay.log" 2>&1 &
+          fi
+          if [ -n "$REPLAY_RUN" ]; then
+            nohup python3 relay/replay_model.py --record "$RUNNER_TEMP/prev/out/model_calls.jsonl" --port 8001 \
+              --after "$REPLAY_AFTER" --live-url http://127.0.0.1:8002/v1 --inject "$RUNNER_TEMP/inject.json" \
+              > "$RUNNER_TEMP/replay.log" 2>&1 &
+          fi
           docker run -d --name gate --network host --env-file "$RUNNER_TEMP/gate.env" \
             -v "$PWD/relay/Caddyfile:/etc/caddy/Caddyfile:ro" caddy:2 caddy run --config /etc/caddy/Caddyfile --adapter caddyfile >/dev/null
           for i in $(seq 1 90); do
@@ -100,6 +136,9 @@ jobs:
             sleep 2
           done
           echo "relay=$r gate=$g after $i tries"
+          if [ -n "$REPLAY_RUN" ]; then                    # a probe call would not be in the recording
+            [ "$g" = "200" ] && exit 0 || exit 1
+          fi
           code=$(curl -s -o probe.json -w '%{http_code}' -m 300 -H "Authorization: Bearer $GK" -H 'Content-Type: application/json' \
             -d "{\"model\":\"$SERVED\",\"messages\":[{\"role\":\"user\",\"content\":\"Reply with the word OK.\"}],\"max_tokens\":2000}" \
             http://127.0.0.1:8090/v1/chat/completions || true)
@@ -146,9 +185,15 @@ jobs:
               print(f.parts[-4], "in", ar.get("n_input_tokens"), "out", ar.get("n_output_tokens"),
                     "exception", (d.get("exception_info") or {}).get("exception_type"))
           PY
-          echo "== relay events"; grep -v -e "^shape" -e "minted" "$RUNNER_TEMP/relay.log" | sed -E 's/^[0-9:]+ //' | sort | uniq -c | sort -rn | head -10
-          cp "$RUNNER_TEMP/eval.log" "$RUNNER_TEMP/relay.log" "$GITHUB_WORKSPACE/out/" 2>/dev/null || true
-          pkill -f kaggle_proxy_relay || true
+          echo "== relay events"; grep -v -e "^shape" -e "minted" "$RUNNER_TEMP/relay.log" 2>/dev/null | sed -E 's/^[0-9:]+ //' | sort | uniq -c | sort -rn | head -10
+          if [ -f "$RUNNER_TEMP/replay.log" ]; then
+            echo "== replay"; grep -E "DIVERGED|replay of" "$RUNNER_TEMP/replay.log" | cut -c1-200
+            curl -s http://127.0.0.1:8001/replay/state; echo
+          fi
+          for f in eval.log relay.log replay.log model_calls.jsonl; do
+            if [ -f "$RUNNER_TEMP/$f" ]; then cp "$RUNNER_TEMP/$f" "$GITHUB_WORKSPACE/out/" || true; fi
+          done
+          pkill -f kaggle_proxy_relay || true; pkill -f replay_model || true
 
       - name: Encrypt outputs
         if: always()

@@ -44,6 +44,30 @@ def token():
         return _tok["base"], _tok["key"]
 
 
+_REC_LOCK = threading.Lock()
+
+
+def record(body: dict, data: bytes, status: int = 200) -> None:
+    """With RELAY_RECORD set, append the request signature and the answer the harness got (one JSON line per call),
+    so a later run can replay this conversation without a model (relay/replay_model.py)."""
+    path = os.environ.get("RELAY_RECORD")
+    if not path:
+        return
+    try:
+        from replay_sig import signature
+        try:
+            resp = json.loads(data)
+        except ValueError:
+            resp = {"error": {"message": data[:2000].decode(errors="replace")}}
+        line = json.dumps({"t": time.time(), "sig": signature(body), "n_tools": len(body.get("tools") or []),
+                           "status": status, "effort": body.get("reasoning_effort"), "resp": resp},
+                          ensure_ascii=False)
+        with _REC_LOCK, open(path, "a", encoding="utf-8") as f:
+            f.write(line + "\n")
+    except Exception as e:  # noqa: BLE001
+        print(time.strftime("%H:%M:%S"), "record failed:", type(e).__name__, flush=True)
+
+
 def fix_body(raw: bytes) -> bytes:
     body = json.loads(raw)
     body["model"] = ALIASES.get(body.get("model"), body.get("model"))
@@ -250,6 +274,8 @@ class H(BaseHTTPRequestHandler):
         pass
 
     def _send(self, code, data: bytes, ctype="application/json"):
+        if code != 200 and getattr(self, "_rec_body", None) is not None:
+            record(self._rec_body, data, code)  # error answers are part of the conversation a replay repeats
         self.send_response(code)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(data)))
@@ -276,6 +302,7 @@ class H(BaseHTTPRequestHandler):
         b = json.loads(payload)
         want_sse = bool(b.pop("stream", False))
         b.pop("stream_options", None)
+        self._rec_body = b
         payload = json.dumps(b).encode()
         # Kaggle proxy: its chat endpoint drops gpt-oss turns whose tool-call header it cannot parse; its Responses
         # endpoint keeps them as reasoning text ending in the call's JSON arguments, which responses_to_chat recovers.
@@ -314,6 +341,8 @@ class H(BaseHTTPRequestHandler):
                         # generated; sampling again usually yields a parsable turn
                         print(time.strftime("%H:%M:%S"), "upstream returned an empty message, retrying", flush=True)
                         continue
+                    if r.status == 200:
+                        record(b, data)
                     if want_sse and r.status == 200:
                         return self._send(200, to_sse(json.loads(data)), "text/event-stream")
                     return self._send(r.status, data, ctype)
