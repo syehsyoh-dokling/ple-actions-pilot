@@ -1,0 +1,159 @@
+# Dev eval of the private syehsyoh-harness on free public runners (4 vCPU / 16 GB): one job per task x model, all in
+# parallel. The harness is pulled from the private repo with a read-only deploy key; trial logs are not printed and
+# the run outputs are uploaded encrypted (RESULTS_KEY), so nothing of the harness becomes public.
+name: harness-eval
+
+on:
+  workflow_dispatch:
+    inputs:
+      tasks:
+        description: "comma-separated dev task ids"
+        default: "wind-diaphragm-shear,seismic-diaphragm-shear"
+      models:
+        description: "comma-separated sponsored models: gpt-oss-120b, gemini-3.8-flash, gemma-4-26b-a4b-it"
+        default: "gpt-oss-120b,gemini-3.8-flash"
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      tasks: ${{ steps.m.outputs.tasks }}
+      models: ${{ steps.m.outputs.models }}
+    steps:
+      - id: m
+        env:
+          TASKS: ${{ inputs.tasks }}
+          MODELS: ${{ inputs.models }}
+        run: |
+          split() { python3 -c 'import sys,json;print(json.dumps([t.strip() for t in sys.argv[1].split(",") if t.strip()]))' "$1"; }
+          echo "tasks=$(split "$TASKS")" >> "$GITHUB_OUTPUT"
+          echo "models=$(split "$MODELS")" >> "$GITHUB_OUTPUT"
+
+  run:
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      matrix:
+        task: ${{ fromJson(needs.plan.outputs.tasks) }}
+        model: ${{ fromJson(needs.plan.outputs.models) }}
+    name: ${{ matrix.task }} / ${{ matrix.model }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Get the private harness (read-only deploy key)
+        uses: actions/checkout@v4
+        with:
+          repository: syehsyoh-dokling/ple-actions-private
+          ssh-key: ${{ secrets.HARNESS_DEPLOY_KEY }}
+          path: private
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          docker image prune -af >/dev/null
+          df -h / | tail -1; nproc; free -g | head -2
+
+      - name: Get the PLE kit (pinned)
+        run: |
+          git clone -q https://github.com/google-research/ple.git ple-kit
+          git -C ple-kit checkout -q 8320f04
+
+      - uses: astral-sh/setup-uv@v6
+
+      - name: Install Harbor
+        run: uv tool install harbor==0.20.0 --with websockets
+
+      - name: Start model relay and gate
+        env:
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+          GOOGLE_API_KEY: ${{ secrets.GOOGLE_API_KEY }}
+          MODEL: ${{ matrix.model }}
+        run: |
+          case "$MODEL" in
+            gpt-oss-120b) ;;                                   # Kaggle Model Proxy (Responses bridge)
+            gemini-*|gemma-*) export UPSTREAM_BASE=https://generativelanguage.googleapis.com/v1beta/openai UPSTREAM_KEY="$GOOGLE_API_KEY" ;;
+            *) echo "unknown model $MODEL"; exit 1 ;;
+          esac
+          GK=$(python3 -c 'import secrets;print(secrets.token_hex(24))')
+          echo "::add-mask::$GK"
+          umask 077
+          echo "MODEL_API_KEY=$GK" > "$RUNNER_TEMP/gate.env"
+          echo "MODEL_SERVER=127.0.0.1:8001" >> "$RUNNER_TEMP/gate.env"
+          nohup uv run --no-project --with kagglesdk python relay/kaggle_proxy_relay.py --port 8001 > "$RUNNER_TEMP/relay.log" 2>&1 &
+          docker run -d --name gate --network host --env-file "$RUNNER_TEMP/gate.env" \
+            -v "$PWD/relay/Caddyfile:/etc/caddy/Caddyfile:ro" caddy:2 caddy run --config /etc/caddy/Caddyfile --adapter caddyfile >/dev/null
+          for i in $(seq 1 90); do
+            r=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8001/v1/models || true)
+            g=$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $GK" http://127.0.0.1:8090/v1/models || true)
+            [ "$r" = "200" ] && [ "$g" = "200" ] && break
+            sleep 2
+          done
+          echo "relay=$r gate=$g after $i tries"
+          code=$(curl -s -o probe.json -w '%{http_code}' -m 300 -H "Authorization: Bearer $GK" -H 'Content-Type: application/json' \
+            -d "{\"model\":\"$MODEL\",\"messages\":[{\"role\":\"user\",\"content\":\"Reply with the word OK.\"}],\"max_tokens\":2000}" \
+            http://127.0.0.1:8090/v1/chat/completions || true)
+          echo "probe HTTP $code"
+          [ "$code" = "200" ]
+
+      - name: Prepare entry
+        env:
+          MODEL: ${{ matrix.model }}
+        run: |
+          cp -r private/harness "$RUNNER_TEMP/entry"
+          cd "$RUNNER_TEMP/entry"
+          sed -i "s#^model_api: .*#model_api: openai-compatible/$MODEL#" submission.yaml
+          grep -E '^(name|model_api):' submission.yaml
+          git init -q && git add -A && git -c user.name=eval -c user.email=eval@localhost commit -qm entry
+
+      - name: Run ${{ matrix.task }} with ${{ matrix.model }}
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          MODEL: ${{ matrix.model }}
+          TASK: ${{ matrix.task }}
+        run: |
+          umask 077
+          grep '^MODEL_API_KEY=' "$RUNNER_TEMP/gate.env" > "$RUNNER_TEMP/run.env"
+          echo "HF_TOKEN=$HF_TOKEN" >> "$RUNNER_TEMP/run.env"
+          echo "MIN_MAX_TOKENS=2048" >> "$RUNNER_TEMP/run.env"
+          [ "$MODEL" = "gpt-oss-120b" ] && echo "MAX_OUTPUT_TOKENS=16000" >> "$RUNNER_TEMP/run.env"
+          cd ple-kit
+          start=$(date +%s)
+          uv run python eval/run.py "$RUNNER_TEMP/entry" --env-file "$RUNNER_TEMP/run.env" \
+            --model-base-url http://localhost:8090/v1 --tasks "$TASK" --out "$GITHUB_WORKSPACE/out" --no-export \
+            > "$RUNNER_TEMP/eval.log" 2>&1 || echo "eval/run.py exit $?"
+          echo "wall seconds: $(( $(date +%s) - start ))"
+          # public log: the score table and totals only
+          grep -E '^(task  |[a-z0-9-]+ +[0-9.]+ +)|mean|warning: [0-9]' "$RUNNER_TEMP/eval.log" | cut -c1-200 | head -20
+          python3 - "$GITHUB_WORKSPACE/out" <<'PY'
+          import json, pathlib, sys
+          for f in pathlib.Path(sys.argv[1]).glob("attempt*/jobs/*/*__*/result.json"):
+              d = json.loads(f.read_text())
+              ar = d.get("agent_result") or {}
+              print(f.parts[-4], "in", ar.get("n_input_tokens"), "out", ar.get("n_output_tokens"),
+                    "exception", (d.get("exception_info") or {}).get("exception_type"))
+          PY
+          echo "== relay events"; grep -v -e "^shape" -e "minted" "$RUNNER_TEMP/relay.log" | sed -E 's/^[0-9:]+ //' | sort | uniq -c | sort -rn | head -10
+          cp "$RUNNER_TEMP/eval.log" "$RUNNER_TEMP/relay.log" "$GITHUB_WORKSPACE/out/" 2>/dev/null || true
+          pkill -f kaggle_proxy_relay || true
+
+      - name: Encrypt outputs
+        if: always()
+        env:
+          RESULTS_KEY: ${{ secrets.RESULTS_KEY }}
+        run: |
+          [ -d out ] || mkdir out
+          tar -czf - out | openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:RESULTS_KEY -out results.tgz.enc
+          ls -l results.tgz.enc
+
+      - name: Upload encrypted outputs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: enc-${{ matrix.task }}-${{ matrix.model }}
+          path: results.tgz.enc
+          retention-days: 7
