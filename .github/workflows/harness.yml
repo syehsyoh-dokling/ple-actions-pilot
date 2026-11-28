@@ -124,8 +124,11 @@ jobs:
             mkdir -p "$RUNNER_TEMP/prev"
             gh run download "$REPLAY_RUN" -R "$GITHUB_REPOSITORY" -n "enc-$TASK-$MODEL" -D "$RUNNER_TEMP/prev"
             openssl enc -d -aes-256-cbc -pbkdf2 -pass env:RESULTS_KEY -in "$RUNNER_TEMP/prev/results.tgz.enc" \
-              | tar -xzf - -C "$RUNNER_TEMP/prev" out/model_calls.jsonl
-            echo "recorded calls: $(wc -l < "$RUNNER_TEMP/prev/out/model_calls.jsonl")"
+              | tar -xzf - -C "$RUNNER_TEMP/prev" --wildcards '*/model_calls.jsonl'
+            REC=$(find "$RUNNER_TEMP/prev" -name model_calls.jsonl | head -1)
+            [ -n "$REC" ] || { echo "run $REPLAY_RUN has no recorded model calls"; exit 1; }
+            mv "$REC" "$RUNNER_TEMP/prev/model_calls.jsonl"
+            echo "recorded calls: $(wc -l < "$RUNNER_TEMP/prev/model_calls.jsonl")"
             RELAY_PORT=8002
             if [ -n "$REPLAY_INJECT" ]; then printf '%s' "$REPLAY_INJECT"; else echo '{}'; fi > "$RUNNER_TEMP/inject.json"
             python3 -c 'import json,sys;json.load(open(sys.argv[1]))' "$RUNNER_TEMP/inject.json"
@@ -144,11 +147,12 @@ jobs:
           echo "MODEL_API_KEY=$GK" > "$RUNNER_TEMP/gate.env"
           echo "MODEL_SERVER=127.0.0.1:8001" >> "$RUNNER_TEMP/gate.env"
           if [ -z "$REPLAY_RUN" ] || [ "$REPLAY_AFTER" = "live" ]; then
-            RELAY_RECORD="$RUNNER_TEMP/model_calls.jsonl" nohup uv run --no-project --with kagglesdk \
+            mkdir -p "$GITHUB_WORKSPACE/rec"   # encrypted with the outputs even when the job is cancelled
+            RELAY_RECORD="$GITHUB_WORKSPACE/rec/model_calls.jsonl" nohup uv run --no-project --with kagglesdk \
               python relay/kaggle_proxy_relay.py --port $RELAY_PORT > "$RUNNER_TEMP/relay.log" 2>&1 &
           fi
           if [ -n "$REPLAY_RUN" ]; then
-            nohup python3 relay/replay_model.py --record "$RUNNER_TEMP/prev/out/model_calls.jsonl" --port 8001 \
+            nohup python3 relay/replay_model.py --record "$RUNNER_TEMP/prev/model_calls.jsonl" --port 8001 \
               --after "$REPLAY_AFTER" --live-url http://127.0.0.1:8002/v1 --inject "$RUNNER_TEMP/inject.json" \
               > "$RUNNER_TEMP/replay.log" 2>&1 &
           fi
@@ -191,6 +195,7 @@ jobs:
           grep '^MODEL_API_KEY=' "$RUNNER_TEMP/gate.env" > "$RUNNER_TEMP/run.env"
           echo "HF_TOKEN=$HF_TOKEN" >> "$RUNNER_TEMP/run.env"
           echo "MIN_MAX_TOKENS=2048" >> "$RUNNER_TEMP/run.env"
+          echo "QUOTA_GIVE_UP_SEC=600" >> "$RUNNER_TEMP/run.env"   # a spent Kaggle day quota: stop after 10 min, not 6 h
           [ "$MODEL" = "gpt-oss-120b" ] && echo "MAX_OUTPUT_TOKENS=16000" >> "$RUNNER_TEMP/run.env"
           [ "$FAST_DEV_TEST" = "1" ] && echo "FAST_DEV_TEST=1" >> "$RUNNER_TEMP/run.env"   # capped turns: smoke test only
           if [ "$MODEL" = "gemma-4-26b" ]; then        # Ollama slot is 64k: let the harness fit its prompts to it
@@ -226,7 +231,7 @@ jobs:
             echo "== replay"; grep -E "DIVERGED|replay of" "$RUNNER_TEMP/replay.log" | cut -c1-200
             curl -s http://127.0.0.1:8001/replay/state; echo
           fi
-          for f in eval.log relay.log replay.log model_calls.jsonl; do
+          for f in eval.log relay.log replay.log; do
             if [ -f "$RUNNER_TEMP/$f" ]; then cp "$RUNNER_TEMP/$f" "$GITHUB_WORKSPACE/out/" || true; fi
           done
           pkill -f kaggle_proxy_relay || true; pkill -f replay_model || true
@@ -237,7 +242,9 @@ jobs:
           RESULTS_KEY: ${{ secrets.RESULTS_KEY }}
         run: |
           [ -d out ] || mkdir out
-          tar -czf - out | openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:RESULTS_KEY -out results.tgz.enc
+          [ -d rec ] || mkdir rec
+          cp "$RUNNER_TEMP/relay.log" "$RUNNER_TEMP/replay.log" rec/ 2>/dev/null || true
+          tar -czf - out rec | openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:RESULTS_KEY -out results.tgz.enc
           ls -l results.tgz.enc
 
       - name: Upload encrypted outputs
