@@ -96,8 +96,9 @@ def to_sse(resp: dict) -> bytes:
     for ch in resp.get("choices") or []:
         msg = ch.get("message") or {}
         delta = {"role": "assistant", "content": msg.get("content")}
-        if msg.get("reasoning"):
-            delta["reasoning"] = msg["reasoning"]
+        for k in ("reasoning", "reasoning_content"):
+            if msg.get(k):
+                delta[k] = msg[k]
         if msg.get("tool_calls"):
             delta["tool_calls"] = [dict(tc, index=i) for i, tc in enumerate(msg["tool_calls"])]
         idx = ch.get("index", 0)
@@ -135,14 +136,13 @@ class H(BaseHTTPRequestHandler):
             payload = fix_body(raw)
         except Exception as e:  # noqa: BLE001
             return self._send(400, json.dumps({"error": f"bad json: {e}"}).encode())
-        want_sse = False
-        if os.environ.get("UPSTREAM_BASE"):
-            # Groq validates the model's tool-call JSON server side and fails a stream mid-way when it does not
-            # parse. Ask without streaming so such a 400 can be retried, then replay the answer as an SSE stream.
-            b = json.loads(payload)
-            want_sse = bool(b.pop("stream", False))
-            b.pop("stream_options", None)
-            payload = json.dumps(b).encode()
+        # Always ask upstream without streaming, then replay the answer as an SSE stream:
+        # - the Kaggle proxy streams gpt-oss chunks with "delta": null and finish_reason "" (text and tool calls lost);
+        # - Groq validates tool-call JSON server side and fails a stream mid-way, which cannot be retried.
+        b = json.loads(payload)
+        want_sse = bool(b.pop("stream", False))
+        b.pop("stream_options", None)
+        payload = json.dumps(b).encode()
         for attempt in range(6):
             base, key = token()
             req = urllib.request.Request(base + "/chat/completions", data=payload,
