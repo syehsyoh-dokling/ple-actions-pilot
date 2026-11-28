@@ -109,13 +109,122 @@ def to_sse(resp: dict) -> bytes:
     return b"".join(b"data: " + json.dumps(e).encode() + b"\n\n" for e in events) + b"data: [DONE]\n\n"
 
 
+def chat_to_responses(body: dict) -> dict:
+    """Translate a chat.completions request into a Responses API request (messages -> input items)."""
+    items, instructions = [], []
+    for m in body.get("messages") or []:
+        role, content = m.get("role"), m.get("content")
+        if isinstance(content, list):
+            content = "".join(p.get("text", "") for p in content if isinstance(p, dict))
+        if role in ("system", "developer"):
+            instructions.append(content or "")
+        elif role == "tool":
+            items.append({"type": "function_call_output", "call_id": m.get("tool_call_id"), "output": content or ""})
+        elif role == "assistant":
+            if content:
+                items.append({"role": "assistant", "content": content})
+            for tc in m.get("tool_calls") or []:
+                f = tc.get("function") or {}
+                items.append({"type": "function_call", "call_id": tc.get("id"), "name": f.get("name"),
+                              "arguments": f.get("arguments") or "{}"})
+        else:
+            items.append({"role": "user", "content": content or ""})
+    out = {"model": body.get("model"), "input": items,
+           "tools": [{"type": "function", "name": t["function"]["name"],
+                      "description": t["function"].get("description") or t["function"]["name"],
+                      "parameters": t["function"].get("parameters") or {"type": "object", "properties": {}}}
+                     for t in body.get("tools") or [] if isinstance(t, dict) and t.get("function")]}
+    if instructions:
+        out["instructions"] = "\n\n".join(instructions)
+    limit = body.get("max_completion_tokens") or body.get("max_tokens")
+    if limit:
+        out["max_output_tokens"] = limit
+    if body.get("reasoning_effort"):
+        out["reasoning"] = {"effort": body["reasoning_effort"]}
+    if body.get("tool_choice") in ("auto", "none", "required"):
+        out["tool_choice"] = body["tool_choice"]
+    if not out["tools"]:
+        out.pop("tools")
+        out.pop("tool_choice", None)
+    return out
+
+
+def _trailing_json(text: str):
+    """The JSON object a text ends with, if any (gpt-oss call arguments that lost their recipient header)."""
+    end = text.rstrip()
+    if not end.endswith("}"):
+        return None
+    depth = 0
+    for i in range(len(end) - 1, -1, -1):
+        depth += {"}": 1, "{": -1}.get(end[i], 0)
+        if depth == 0:
+            try:
+                v = json.loads(end[i:])
+                return v if isinstance(v, dict) else None
+            except Exception:  # noqa: BLE001
+                return None
+    return None
+
+
+def match_tool(args: dict, tools: list) -> str | None:
+    """The one offered tool whose parameter schema fits `args`: all required keys present, no unknown keys.
+    Ties go to the tool with the most required keys matched; an unresolved tie returns None."""
+    best, score, tie = None, -1, False
+    for t in tools:
+        f = t.get("function") or {}
+        p = f.get("parameters") or {}
+        props, req = set((p.get("properties") or {})), set(p.get("required") or [])
+        if not req <= set(args) or not set(args) <= props:
+            continue
+        s = len(req)
+        if s > score:
+            best, score, tie = f.get("name"), s, False
+        elif s == score:
+            tie = True
+    return None if tie else best
+
+
+def responses_to_chat(resp: dict, tools: list) -> dict:
+    """Translate a Responses API answer into a chat.completion, recovering a tool call whose header was lost."""
+    text, reasoning, calls = [], [], []
+    for o in resp.get("output") or []:
+        if o.get("type") == "message":
+            text += [c.get("text", "") for c in o.get("content") or [] if c.get("type") in ("output_text", "text")]
+        elif o.get("type") == "reasoning":
+            reasoning += [s.get("text", "") for s in (o.get("summary") or []) + (o.get("content") or [])]
+        elif o.get("type") == "function_call":
+            calls.append({"id": o.get("call_id"), "type": "function",
+                          "function": {"name": o.get("name"), "arguments": o.get("arguments") or "{}"}})
+    recovered = False
+    if not calls and not "".join(text).strip():
+        args = _trailing_json("".join(reasoning))
+        name = match_tool(args, tools) if args else None
+        if name:
+            calls.append({"id": f"call_rec_{int(time.time() * 1000)}", "type": "function",
+                          "function": {"name": name, "arguments": json.dumps(args)}})
+            recovered = True
+    msg = {"role": "assistant", "content": "".join(text) or None}
+    if reasoning:
+        msg["reasoning_content"] = "\n".join(reasoning)
+    if calls:
+        msg["tool_calls"] = calls
+    u = resp.get("usage") or {}
+    finish = "tool_calls" if calls else ("length" if (resp.get("incomplete_details") or {}).get("reason")
+                                         == "max_output_tokens" else "stop")
+    return {"id": resp.get("id", "relay"), "object": "chat.completion", "created": int(time.time()),
+            "model": resp.get("model", ""), "recovered": recovered,
+            "choices": [{"index": 0, "finish_reason": finish, "message": msg}],
+            "usage": {"prompt_tokens": u.get("input_tokens", 0), "completion_tokens": u.get("output_tokens", 0),
+                      "total_tokens": u.get("total_tokens", 0)}}
+
+
 def empty_answer(data: bytes) -> bool:
     """True when a chat.completion carries neither text nor tool calls (nor reasoning)."""
     try:
         m = ((json.loads(data).get("choices") or [{}])[0].get("message")) or {}
     except Exception:  # noqa: BLE001
         return False
-    return not (m.get("content") or m.get("tool_calls") or m.get("reasoning") or m.get("reasoning_content"))
+    return not (m.get("content") or m.get("tool_calls"))
 
 
 def summarize(payload: bytes, data: bytes) -> None:
@@ -168,9 +277,13 @@ class H(BaseHTTPRequestHandler):
         want_sse = bool(b.pop("stream", False))
         b.pop("stream_options", None)
         payload = json.dumps(b).encode()
+        # Kaggle proxy: its chat endpoint drops gpt-oss turns whose tool-call header it cannot parse; its Responses
+        # endpoint keeps them as reasoning text ending in the call's JSON arguments, which responses_to_chat recovers.
+        use_responses = not os.environ.get("UPSTREAM_BASE") and os.environ.get("RELAY_API", "responses") == "responses"
+        send = json.dumps(chat_to_responses(b)).encode() if use_responses else payload
         for attempt in range(6):
             base, key = token()
-            req = urllib.request.Request(base + "/chat/completions", data=payload,
+            req = urllib.request.Request(base + ("/responses" if use_responses else "/chat/completions"), data=send,
                                          headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json",
                                                   "User-Agent": "ple-relay/1.0"})  # Cloudflare (Groq) blocks urllib's default UA: error 1010
             try:
@@ -190,6 +303,11 @@ class H(BaseHTTPRequestHandler):
                         self.wfile.write(b"0\r\n\r\n")
                         return
                     data = r.read()
+                    if use_responses and r.status == 200:
+                        conv = responses_to_chat(json.loads(data), b.get("tools") or [])
+                        if conv.pop("recovered"):
+                            print(time.strftime("%H:%M:%S"), "recovered a tool call from reasoning text", flush=True)
+                        data, ctype = json.dumps(conv).encode(), "application/json"
                     summarize(payload, data)
                     if r.status == 200 and empty_answer(data) and attempt < 5:
                         # the Kaggle proxy drops gpt-oss output it cannot parse (message {}), though tokens were
