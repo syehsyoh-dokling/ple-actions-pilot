@@ -10,7 +10,7 @@ on:
         description: "comma-separated dev task ids"
         default: "wind-diaphragm-shear,seismic-diaphragm-shear"
       models:
-        description: "comma-separated sponsored models: gpt-oss-120b, gemini-3.8-flash, gemma-4-26b-a4b-it"
+        description: "comma-separated sponsored models: gpt-oss-120b, gemini-3.8-flash, gemma-4-26b-a4b-it (Gemini API), gemma-4-26b (Kaggle GPU server)"
         default: "gpt-oss-120b,gemini-3.8-flash"
 
 permissions:
@@ -72,13 +72,19 @@ jobs:
         env:
           KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
           GOOGLE_API_KEY: ${{ secrets.GOOGLE_API_KEY }}
+          PLE_GATE_KEY: ${{ secrets.PLE_GATE_KEY }}
+          GEMMA_BASE_URL: ${{ secrets.GEMMA_BASE_URL }}
           MODEL: ${{ matrix.model }}
         run: |
+          SERVED="$MODEL"
           case "$MODEL" in
             gpt-oss-120b) ;;                                   # Kaggle Model Proxy (Responses bridge)
+            gemma-4-26b)                                       # Ollama gemma4:26b (Q4) on a Kaggle T4x2 notebook, via ngrok
+              export UPSTREAM_BASE="$GEMMA_BASE_URL" UPSTREAM_KEY="$PLE_GATE_KEY"; SERVED="gemma4:26b" ;;
             gemini-*|gemma-*) export UPSTREAM_BASE=https://generativelanguage.googleapis.com/v1beta/openai UPSTREAM_KEY="$GOOGLE_API_KEY" ;;
             *) echo "unknown model $MODEL"; exit 1 ;;
           esac
+          echo "SERVED=$SERVED" >> "$GITHUB_ENV"
           GK=$(python3 -c 'import secrets;print(secrets.token_hex(24))')
           echo "::add-mask::$GK"
           umask 077
@@ -95,7 +101,7 @@ jobs:
           done
           echo "relay=$r gate=$g after $i tries"
           code=$(curl -s -o probe.json -w '%{http_code}' -m 300 -H "Authorization: Bearer $GK" -H 'Content-Type: application/json' \
-            -d "{\"model\":\"$MODEL\",\"messages\":[{\"role\":\"user\",\"content\":\"Reply with the word OK.\"}],\"max_tokens\":2000}" \
+            -d "{\"model\":\"$SERVED\",\"messages\":[{\"role\":\"user\",\"content\":\"Reply with the word OK.\"}],\"max_tokens\":2000}" \
             http://127.0.0.1:8090/v1/chat/completions || true)
           echo "probe HTTP $code"
           [ "$code" = "200" ]
@@ -106,7 +112,7 @@ jobs:
         run: |
           cp -r private/harness "$RUNNER_TEMP/entry"
           cd "$RUNNER_TEMP/entry"
-          sed -i "s#^model_api: .*#model_api: openai-compatible/$MODEL#" submission.yaml
+          sed -i "s#^model_api: .*#model_api: openai-compatible/$SERVED#" submission.yaml
           grep -E '^(name|model_api):' submission.yaml
           git init -q && git add -A && git -c user.name=eval -c user.email=eval@localhost commit -qm entry
 
@@ -121,6 +127,9 @@ jobs:
           echo "HF_TOKEN=$HF_TOKEN" >> "$RUNNER_TEMP/run.env"
           echo "MIN_MAX_TOKENS=2048" >> "$RUNNER_TEMP/run.env"
           [ "$MODEL" = "gpt-oss-120b" ] && echo "MAX_OUTPUT_TOKENS=16000" >> "$RUNNER_TEMP/run.env"
+          if [ "$MODEL" = "gemma-4-26b" ]; then        # Ollama slot is 64k: let the harness fit its prompts to it
+            echo "MODEL_CONTEXT_TOKENS=65536" >> "$RUNNER_TEMP/run.env"; echo "MAX_OUTPUT_TOKENS=8192" >> "$RUNNER_TEMP/run.env"
+          fi
           cd ple-kit
           start=$(date +%s)
           uv run python eval/run.py "$RUNNER_TEMP/entry" --env-file "$RUNNER_TEMP/run.env" \
