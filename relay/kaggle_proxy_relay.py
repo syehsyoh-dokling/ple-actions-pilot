@@ -109,6 +109,22 @@ def to_sse(resp: dict) -> bytes:
     return b"".join(b"data: " + json.dumps(e).encode() + b"\n\n" for e in events) + b"data: [DONE]\n\n"
 
 
+def summarize(payload: bytes, data: bytes) -> None:
+    """Log the shape of a request/answer pair (keys, sizes, finish reason), never its text."""
+    try:
+        q, a = json.loads(payload), json.loads(data)
+        ch = (a.get("choices") or [{}])[0]
+        m = ch.get("message") or {}
+        print("shape req:", {k: (len(v) if isinstance(v, (list, str)) else v) for k, v in q.items()
+                             if k not in ("model",)},
+              "| ans finish:", ch.get("finish_reason"), "msg keys:", sorted(m),
+              "content len:", len(m.get("content") or ""), "tool_calls:", len(m.get("tool_calls") or []),
+              "reasoning len:", len(m.get("reasoning") or m.get("reasoning_content") or ""),
+              "usage out:", (a.get("usage") or {}).get("completion_tokens"), flush=True)
+    except Exception as e:  # noqa: BLE001
+        print("shape: unparsable", type(e).__name__, flush=True)
+
+
 class H(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
@@ -165,6 +181,7 @@ class H(BaseHTTPRequestHandler):
                         self.wfile.write(b"0\r\n\r\n")
                         return
                     data = r.read()
+                    summarize(payload, data)
                     if want_sse and r.status == 200:
                         return self._send(200, to_sse(json.loads(data)), "text/event-stream")
                     return self._send(r.status, data, ctype)
