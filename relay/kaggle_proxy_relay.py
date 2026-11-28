@@ -109,6 +109,15 @@ def to_sse(resp: dict) -> bytes:
     return b"".join(b"data: " + json.dumps(e).encode() + b"\n\n" for e in events) + b"data: [DONE]\n\n"
 
 
+def empty_answer(data: bytes) -> bool:
+    """True when a chat.completion carries neither text nor tool calls (nor reasoning)."""
+    try:
+        m = ((json.loads(data).get("choices") or [{}])[0].get("message")) or {}
+    except Exception:  # noqa: BLE001
+        return False
+    return not (m.get("content") or m.get("tool_calls") or m.get("reasoning") or m.get("reasoning_content"))
+
+
 def summarize(payload: bytes, data: bytes) -> None:
     """Log the shape of a request/answer pair (keys, sizes, finish reason), never its text."""
     try:
@@ -182,6 +191,11 @@ class H(BaseHTTPRequestHandler):
                         return
                     data = r.read()
                     summarize(payload, data)
+                    if r.status == 200 and empty_answer(data) and attempt < 5:
+                        # the Kaggle proxy drops gpt-oss output it cannot parse (message {}), though tokens were
+                        # generated; sampling again usually yields a parsable turn
+                        print(time.strftime("%H:%M:%S"), "upstream returned an empty message, retrying", flush=True)
+                        continue
                     if want_sse and r.status == 200:
                         return self._send(200, to_sse(json.loads(data)), "text/event-stream")
                     return self._send(r.status, data, ctype)
