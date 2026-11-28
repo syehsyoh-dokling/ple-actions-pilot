@@ -21,6 +21,9 @@ on:
       replay_inject:
         description: 'replay: JSON {"<call number>": <answer>} to replace chosen answers, e.g. {"40": {"reasoning_only": "Now writing script."}}'
         default: ""
+      fast_dev_test:
+        description: "1 = capped turns (planner 2, worker 35, 1 fix round): a quick smoke test of model behaviour, not a score"
+        default: "0"
 
 permissions:
   contents: read
@@ -62,11 +65,8 @@ jobs:
           ssh-key: ${{ secrets.HARNESS_DEPLOY_KEY }}
           path: private
 
-      - name: Free disk space
-        run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost
-          docker image prune -af >/dev/null
-          df -h / | tail -1; nproc; free -g | head -2
+      - name: Runner
+        run: df -h / | tail -1; nproc; free -g | head -2   # ~100 GB free: no disk cleanup needed
 
       - name: Get the PLE kit (pinned)
         run: |
@@ -77,6 +77,31 @@ jobs:
 
       - name: Install Harbor
         run: uv tool install harbor==0.20.0 --with websockets
+
+      # Build cache: the kit's task download + harness bundle (~/.cache/plebench) and the images it builds (builder,
+      # task). Encrypted with RESULTS_KEY because this repo is public and the bundle holds the private harness.
+      - name: Restore build cache
+        id: bcache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/bcache
+          key: ple-build-v1-${{ matrix.task }}-${{ hashFiles('private/harness/**') }}
+          restore-keys: ple-build-v1-${{ matrix.task }}-
+
+      - name: Load build cache
+        env:
+          RESULTS_KEY: ${{ secrets.RESULTS_KEY }}
+        run: |
+          docker images -q --no-trunc | sort -u > "$RUNNER_TEMP/images-before.txt"
+          B="$RUNNER_TEMP/bcache"
+          if [ -f "$B/plebench.tar.zst.enc" ]; then
+            start=$(date +%s)
+            openssl enc -d -aes-256-cbc -pbkdf2 -pass env:RESULTS_KEY -in "$B/plebench.tar.zst.enc" | zstd -dq | tar -xf - -C "$HOME"
+            openssl enc -d -aes-256-cbc -pbkdf2 -pass env:RESULTS_KEY -in "$B/images.tar.zst.enc" | zstd -dq | docker load -q
+            echo "build cache loaded in $(( $(date +%s) - start )) s"
+          else
+            echo "no build cache yet"
+          fi
 
       - name: Start model relay and gate
         env:
@@ -160,12 +185,14 @@ jobs:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
           MODEL: ${{ matrix.model }}
           TASK: ${{ matrix.task }}
+          FAST_DEV_TEST: ${{ inputs.fast_dev_test }}
         run: |
           umask 077
           grep '^MODEL_API_KEY=' "$RUNNER_TEMP/gate.env" > "$RUNNER_TEMP/run.env"
           echo "HF_TOKEN=$HF_TOKEN" >> "$RUNNER_TEMP/run.env"
           echo "MIN_MAX_TOKENS=2048" >> "$RUNNER_TEMP/run.env"
           [ "$MODEL" = "gpt-oss-120b" ] && echo "MAX_OUTPUT_TOKENS=16000" >> "$RUNNER_TEMP/run.env"
+          [ "$FAST_DEV_TEST" = "1" ] && echo "FAST_DEV_TEST=1" >> "$RUNNER_TEMP/run.env"   # capped turns: smoke test only
           if [ "$MODEL" = "gemma-4-26b" ]; then        # Ollama slot is 64k: let the harness fit its prompts to it
             echo "MODEL_CONTEXT_TOKENS=65536" >> "$RUNNER_TEMP/run.env"; echo "MAX_OUTPUT_TOKENS=8192" >> "$RUNNER_TEMP/run.env"
           fi
@@ -184,6 +211,15 @@ jobs:
               ar = d.get("agent_result") or {}
               print(f.parts[-4], "in", ar.get("n_input_tokens"), "out", ar.get("n_output_tokens"),
                     "exception", (d.get("exception_info") or {}).get("exception_type"))
+              from datetime import datetime
+              def secs(k):
+                  v = d.get(k) or {}
+                  try:
+                      return round((datetime.fromisoformat(v["finished_at"].rstrip("Z")) -
+                                    datetime.fromisoformat(v["started_at"].rstrip("Z"))).total_seconds())
+                  except (KeyError, TypeError, ValueError):
+                      return None
+              print("phase seconds:", {k: secs(k) for k in ("environment_setup", "agent_setup", "agent_execution", "verifier")})
           PY
           echo "== relay events"; grep -v -e "^shape" -e "minted" "$RUNNER_TEMP/relay.log" 2>/dev/null | sed -E 's/^[0-9:]+ //' | sort | uniq -c | sort -rn | head -10
           if [ -f "$RUNNER_TEMP/replay.log" ]; then
@@ -210,4 +246,26 @@ jobs:
         with:
           name: enc-${{ matrix.task }}-${{ matrix.model }}
           path: results.tgz.enc
+
+      - name: Pack build cache
+        id: pack
+        if: always() && steps.bcache.outputs.cache-hit != 'true'
+        env:
+          RESULTS_KEY: ${{ secrets.RESULTS_KEY }}
+        run: |
+          B="$RUNNER_TEMP/bcache"; rm -rf "$B"; mkdir -p "$B"
+          imgs=$(docker images --no-trunc --format '{{.ID}} {{.Repository}}:{{.Tag}}' | grep -v -e ' caddy:' -e '<none>' \
+                 | grep -v -F -f "$RUNNER_TEMP/images-before.txt" | cut -d' ' -f2 | sort -u | tr '\n' ' ')
+          echo "images to cache: $imgs"
+          if [ -z "$imgs" ] || [ ! -d "$HOME/.cache/plebench" ]; then echo "nothing to cache"; exit 0; fi
+          docker save $imgs | zstd -q -T0 -3 | openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:RESULTS_KEY -out "$B/images.tar.zst.enc"
+          tar -C "$HOME" -cf - .cache/plebench | zstd -q -T0 -3 | openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:RESULTS_KEY -out "$B/plebench.tar.zst.enc"
+          ls -l "$B"; echo "ok=1" >> "$GITHUB_OUTPUT"
+
+      - name: Save build cache
+        if: always() && steps.pack.outputs.ok == '1'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/bcache
+          key: ple-build-v1-${{ matrix.task }}-${{ hashFiles('private/harness/**') }}
           retention-days: 7
