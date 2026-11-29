@@ -24,6 +24,12 @@ on:
       fast_dev_test:
         description: "1 = capped turns (planner 2, worker 35, 1 fix round): a quick smoke test of model behaviour, not a score"
         default: "0"
+      judge:
+        description: "judge for rubric/checks-judge tasks, on the Kaggle proxy (the leaderboard judges with Claude Opus 5.5, which the proxy does not serve; Claude Sonnet 5 is the nearest)"
+        default: "anthropic/claude-sonnet-5@default"
+      regrade_run:
+        description: "regrade: id of an earlier harness-eval run whose artifacts are graded again with the judge above (the harness does not run)"
+        default: ""
 
 permissions:
   contents: read
@@ -116,6 +122,7 @@ jobs:
           REPLAY_RUN: ${{ inputs.replay_run }}
           REPLAY_AFTER: ${{ inputs.replay_after }}
           REPLAY_INJECT: ${{ inputs.replay_inject }}
+          REGRADE_RUN: ${{ inputs.regrade_run }}
         run: |
           SERVED="$MODEL"
           RELAY_PORT=8001
@@ -158,6 +165,16 @@ jobs:
           fi
           docker run -d --name gate --network host --env-file "$RUNNER_TEMP/gate.env" \
             -v "$PWD/relay/Caddyfile:/etc/caddy/Caddyfile:ro" caddy:2 caddy run --config /etc/caddy/Caddyfile --adapter caddyfile >/dev/null
+          # judge: its own relay (plain chat API, not recorded) behind its own gate on :8091, so judge calls never reach
+          # the replay server and are never part of a recording
+          JK=$(python3 -c 'import secrets;print(secrets.token_hex(24))')
+          echo "::add-mask::$JK"
+          printf 'MODEL_API_KEY=%s\nMODEL_SERVER=127.0.0.1:8003\nGATE_ADDRESS=:8091\n' "$JK" > "$RUNNER_TEMP/jgate.env"
+          echo "JUDGE_API_KEY=$JK" > "$RUNNER_TEMP/judge.env"
+          RELAY_API=chat nohup uv run --no-project --with kagglesdk python relay/kaggle_proxy_relay.py --port 8003 \
+            > "$RUNNER_TEMP/judge_relay.log" 2>&1 &
+          docker run -d --name jgate --network host --env-file "$RUNNER_TEMP/jgate.env" \
+            -v "$PWD/relay/Caddyfile:/etc/caddy/Caddyfile:ro" caddy:2 caddy run --config /etc/caddy/Caddyfile --adapter caddyfile >/dev/null
           for i in $(seq 1 90); do
             r=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8001/v1/models || true)
             g=$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $GK" http://127.0.0.1:8090/v1/models || true)
@@ -165,7 +182,12 @@ jobs:
             sleep 2
           done
           echo "relay=$r gate=$g after $i tries"
-          if [ -n "$REPLAY_RUN" ]; then                    # a probe call would not be in the recording
+          for i in $(seq 1 60); do
+            j=$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $JK" http://127.0.0.1:8091/v1/models || true)
+            [ "$j" = "200" ] && break; sleep 2
+          done
+          echo "judge gate=$j"
+          if [ -n "$REPLAY_RUN" ] || [ -n "$REGRADE_RUN" ]; then   # a probe call would not be in the recording
             [ "$g" = "200" ] && exit 0 || exit 1
           fi
           code=$(curl -s -o probe.json -w '%{http_code}' -m 300 -H "Authorization: Bearer $GK" -H 'Content-Type: application/json' \
@@ -190,9 +212,26 @@ jobs:
           MODEL: ${{ matrix.model }}
           TASK: ${{ matrix.task }}
           FAST_DEV_TEST: ${{ inputs.fast_dev_test }}
+          JUDGE: ${{ inputs.judge }}
+          REGRADE_RUN: ${{ inputs.regrade_run }}
+          RESULTS_KEY: ${{ secrets.RESULTS_KEY }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           umask 077
           grep '^MODEL_API_KEY=' "$RUNNER_TEMP/gate.env" > "$RUNNER_TEMP/run.env"
+          cat "$RUNNER_TEMP/judge.env" >> "$RUNNER_TEMP/run.env"
+          echo "JUDGE_BASE_URL=http://localhost:8091/v1" >> "$RUNNER_TEMP/run.env"
+          echo "JUDGE_MODEL=$JUDGE" >> "$RUNNER_TEMP/run.env"
+          ART=()
+          if [ -n "$REGRADE_RUN" ]; then              # grade the artifacts of an earlier run; the harness does not run
+            mkdir -p "$RUNNER_TEMP/rg"
+            gh run download "$REGRADE_RUN" -R "$GITHUB_REPOSITORY" -n "enc-$TASK-$MODEL" -D "$RUNNER_TEMP/rg"
+            openssl enc -d -aes-256-cbc -pbkdf2 -pass env:RESULTS_KEY -in "$RUNNER_TEMP/rg/results.tgz.enc" \
+              | tar -xzf - -C "$RUNNER_TEMP/rg" out/artifacts
+            rm -rf "$RUNNER_TEMP/entry/artifacts"; cp -r "$RUNNER_TEMP/rg/out/artifacts" "$RUNNER_TEMP/entry/artifacts"
+            ls "$RUNNER_TEMP/entry/artifacts"
+            ART=(--artifacts "$RUNNER_TEMP/entry")
+          fi
           echo "HF_TOKEN=$HF_TOKEN" >> "$RUNNER_TEMP/run.env"
           echo "MIN_MAX_TOKENS=2048" >> "$RUNNER_TEMP/run.env"
           echo "QUOTA_GIVE_UP_SEC=600" >> "$RUNNER_TEMP/run.env"   # a spent Kaggle day quota: stop after 10 min, not 6 h
@@ -203,9 +242,15 @@ jobs:
           fi
           cd ple-kit
           start=$(date +%s)
-          uv run python eval/run.py "$RUNNER_TEMP/entry" --env-file "$RUNNER_TEMP/run.env" \
-            --model-base-url http://localhost:8090/v1 --tasks "$TASK" --out "$GITHUB_WORKSPACE/out" --no-export \
-            > "$RUNNER_TEMP/eval.log" 2>&1 || echo "eval/run.py exit $?"
+          if [ -n "$REGRADE_RUN" ]; then
+            uv run python eval/run.py "${ART[@]}" --env-file "$RUNNER_TEMP/run.env" --tasks "$TASK" \
+              --out "$GITHUB_WORKSPACE/out" > "$RUNNER_TEMP/eval.log" 2>&1 || echo "eval/run.py exit $?"
+          else
+            uv run python eval/run.py "$RUNNER_TEMP/entry" --env-file "$RUNNER_TEMP/run.env" \
+              --model-base-url http://localhost:8090/v1 --tasks "$TASK" --out "$GITHUB_WORKSPACE/out" --no-export \
+              > "$RUNNER_TEMP/eval.log" 2>&1 || echo "eval/run.py exit $?"
+          fi
+          grep -iE "judged by|judge" "$RUNNER_TEMP/eval.log" | grep -v -i key | cut -c1-200 | head -3
           echo "wall seconds: $(( $(date +%s) - start ))"
           # public log: the score table and totals only
           grep -E '^(task  |[a-z0-9-]+ +[0-9.]+ +)|mean|warning: [0-9]' "$RUNNER_TEMP/eval.log" | cut -c1-200 | head -20
@@ -231,7 +276,7 @@ jobs:
             echo "== replay"; grep -E "DIVERGED|replay of" "$RUNNER_TEMP/replay.log" | cut -c1-200
             curl -s http://127.0.0.1:8001/replay/state; echo
           fi
-          for f in eval.log relay.log replay.log; do
+          for f in eval.log relay.log replay.log judge_relay.log; do
             if [ -f "$RUNNER_TEMP/$f" ]; then cp "$RUNNER_TEMP/$f" "$GITHUB_WORKSPACE/out/" || true; fi
           done
           pkill -f kaggle_proxy_relay || true; pkill -f replay_model || true
