@@ -23,7 +23,7 @@ import time
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from replay_sig import first_difference, signature
+from replay_sig import first_difference, signature, tool_indexes
 
 ARGS = None
 CALLS: list[dict] = []
@@ -31,6 +31,7 @@ USED: set[int] = set()
 STATE = {"n": 0, "diverged": None, "served": 0, "live": 0, "stopped": 0}
 LOCK = threading.Lock()
 INJECT: dict[str, dict] = {}
+TOLERATED: set[int] = set()  # tool-result message indexes already reported as differing (loose mode)
 
 
 class Recorded(Exception):
@@ -78,17 +79,25 @@ def answer(body: dict) -> dict:
                                   "stop")
             return completion(inj, "tool_calls" if inj.get("tool_calls") else "stop")
         if STATE["diverged"] is None:
+            # loose: tool output may differ from the recording (file dates, timings, ordering) without ending the
+            # replay; the model's and the harness's own messages must still match exactly
+            skip = tool_indexes(body) if ARGS.tools == "loose" else set()
             for i, c in enumerate(CALLS):
-                if i not in USED and c["sig"] == sig:
+                if i not in USED and len(c["sig"]) == len(sig) and first_difference(c["sig"], sig, skip) is None:
                     USED.add(i)
                     STATE["served"] += 1
+                    new = [j for j in sorted(skip) if j < len(sig) - 1 and c["sig"][j] != sig[j] and j not in TOLERATED]
+                    TOLERATED.update(new)
+                    if new:
+                        log(f"call {n}: tool output #{','.join(map(str, new))} differs from the recording (tolerated)")
                     log(f"call {n}: replayed recorded call {i + 1} ({len(sig) - 1} messages, HTTP {c.get('status', 200)})")
                     if c.get("status", 200) != 200:
                         raise Recorded(c["status"], c["resp"])
                     return c["resp"]
             # nearest unused recorded call with the same prefix tells where the harness changed the conversation
-            best = max(range(len(CALLS)), key=lambda i: first_difference(CALLS[i]["sig"], sig) or 0, default=None)
-            at = first_difference(CALLS[best]["sig"], sig) if best is not None else 0
+            best = max(range(len(CALLS)), key=lambda i: first_difference(CALLS[i]["sig"], sig, skip) or 0,
+                       default=None)
+            at = first_difference(CALLS[best]["sig"], sig, skip) if best is not None else 0
             role = (body.get("messages") or [{}])[at]["role"] if at is not None and at < len(sig) else "?"
             STATE["diverged"] = n
             log(f"DIVERGED at call {n}: first new message is #{at} (role {role}); nearest recorded call "
@@ -151,6 +160,8 @@ def main():
     p.add_argument("--live-url", default="http://127.0.0.1:8002/v1")
     p.add_argument("--inject")
     p.add_argument("--port", type=int, default=8001)
+    p.add_argument("--tools", choices=("loose", "strict"), default="loose",
+                   help="loose: a tool result that differs from the recording is logged, not a divergence")
     ARGS = p.parse_args()
     with open(ARGS.record, encoding="utf-8") as f:
         CALLS.extend(json.loads(line) for line in f if line.strip())

@@ -14,11 +14,18 @@ _VOLATILE = [
     (re.compile(r"\(\d+(?:\.\d+)? ?s\)"), "(<t>s)"),
     (re.compile(r"call_[A-Za-z0-9_]+"), "call_<id>"),
 ]
+# clock times (`ls -l` dates, ISO timestamps, HH:MM:SS), removed from tool results only, so the hashes of other
+# messages stay as in older recordings
+_CLOCK = [
+    (re.compile(r"\b(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) +\d{1,2} +(?:\d{1,2}:\d{2}|\d{4})\b"), "<date>"),
+    (re.compile(r"\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?"), "<datetime>"),
+    (re.compile(r"\b\d{1,2}:\d{2}:\d{2}(?:\.\d+)?\b"), "<time>"),
+]
 
 
-def _norm_text(text):
+def _norm_text(text, clock=False):
     s = text if isinstance(text, str) else json.dumps(text, sort_keys=True)
-    for rx, rep in _VOLATILE:
+    for rx, rep in _VOLATILE + (_CLOCK if clock else []):
         s = rx.sub(rep, s)
     return s.strip()
 
@@ -27,7 +34,8 @@ def norm_message(m):
     """Role, text and tool calls (name + arguments) of one message, without ids."""
     calls = [(c.get("function") or {}).get("name", "") + " " + _norm_text((c.get("function") or {}).get("arguments", ""))
              for c in m.get("tool_calls") or []]
-    return json.dumps([m.get("role"), _norm_text(m.get("content") or ""), calls], ensure_ascii=False)
+    content = _norm_text(m.get("content") or "", clock=m.get("role") == "tool")
+    return json.dumps([m.get("role"), content, calls], ensure_ascii=False)
 
 
 def signature(body):
@@ -38,9 +46,14 @@ def signature(body):
     return sig + ["opt:" + hashlib.sha256(opts.encode()).hexdigest()[:12]]
 
 
-def first_difference(a, b):
-    """Index of the first message whose hash differs (or the shorter length)."""
+def first_difference(a, b, skip=()):
+    """Index of the first message whose hash differs (or the shorter length); indexes in `skip` are not compared."""
     for i, (x, y) in enumerate(zip(a, b)):
-        if x != y:
+        if x != y and i not in skip:
             return i
     return min(len(a), len(b)) if len(a) != len(b) else None
+
+
+def tool_indexes(body):
+    """Indexes of the tool-result messages of a request: what the sandbox printed, not what the model or harness said."""
+    return {i for i, m in enumerate(body.get("messages") or []) if m.get("role") == "tool"}
