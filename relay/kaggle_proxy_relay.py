@@ -212,21 +212,38 @@ _HARMONY = re.compile(r"<\|channel\|>\s*commentary(?:\s+to=(?:functions\.)?([\w\
                       r"\s*<\|message\|>(.*?)(?:<\|end\|>|<\|call\|>|$)", re.S)
 
 
-def leaked_call(text: str, tools: list):
+def fitting_tools(args: dict, tools: list) -> list:
+    """Every offered tool whose schema fits `args` (all required keys present, no unknown keys)."""
+    out = []
+    for t in tools:
+        f = t.get("function") or {}
+        p = f.get("parameters") or {}
+        props, req = set((p.get("properties") or {})), set(p.get("required") or [])
+        if req <= set(args) <= props:
+            out.append(f.get("name"))
+    return out
+
+
+def leaked_call(text: str, tools: list, history: list | None = None):
     """The last tool call written as raw harmony markup in a text: (name, args) or (None, None). The name comes from
-    its `to=functions.<name>` header when present, else from the one tool whose schema fits the arguments."""
+    its `to=functions.<name>` header when present, else from the one tool whose schema fits the arguments, else
+    (several fit) from the most recent earlier call of the conversation to one of them."""
     names = {(t.get("function") or {}).get("name") for t in tools}
+    recent = [c.get("function", {}).get("name") for m in reversed(history or []) for c in (m.get("tool_calls") or [])]
     for m in reversed(list(_HARMONY.finditer(text))):
         args = _trailing_json(m.group(2).strip())
         if not isinstance(args, dict):
             continue
         name = m.group(1) if m.group(1) in names else match_tool(args, tools)
+        if not name:
+            fit = fitting_tools(args, tools)
+            name = next((n for n in recent if n in fit), None)
         if name:
             return name, args
     return None, None
 
 
-def responses_to_chat(resp: dict, tools: list) -> dict:
+def responses_to_chat(resp: dict, tools: list, history: list | None = None) -> dict:
     """Translate a Responses API answer into a chat.completion, recovering a tool call whose header was lost."""
     text, reasoning, calls = [], [], []
     for o in resp.get("output") or []:
@@ -248,7 +265,7 @@ def responses_to_chat(resp: dict, tools: list) -> dict:
     joined = "".join(text)
     if not calls and "<|channel|>" in joined:
         # gpt-oss harmony markup leaked into the text: a tool call whose header the proxy did not parse
-        name, args = leaked_call(joined, tools)
+        name, args = leaked_call(joined, tools, history)
         if name:
             calls.append({"id": f"call_rec_{int(time.time() * 1000)}", "type": "function",
                           "function": {"name": name, "arguments": json.dumps(args)}})
@@ -359,7 +376,7 @@ class H(BaseHTTPRequestHandler):
                         return
                     data = r.read()
                     if use_responses and r.status == 200:
-                        conv = responses_to_chat(json.loads(data), b.get("tools") or [])
+                        conv = responses_to_chat(json.loads(data), b.get("tools") or [], b.get("messages") or [])
                         if conv.pop("recovered"):
                             print(time.strftime("%H:%M:%S"), "recovered a tool call from reasoning text", flush=True)
                         data, ctype = json.dumps(conv).encode(), "application/json"
