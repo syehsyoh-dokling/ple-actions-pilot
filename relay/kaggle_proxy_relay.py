@@ -208,6 +208,24 @@ def match_tool(args: dict, tools: list) -> str | None:
     return None if tie else best
 
 
+_HARMONY = re.compile(r"<\|channel\|>\s*commentary(?:\s+to=(?:functions\.)?([\w\-]+))?[^<]*?(?:<\|constrain\|>\w+)?"
+                      r"\s*<\|message\|>(.*?)(?:<\|end\|>|<\|call\|>|$)", re.S)
+
+
+def leaked_call(text: str, tools: list):
+    """The last tool call written as raw harmony markup in a text: (name, args) or (None, None). The name comes from
+    its `to=functions.<name>` header when present, else from the one tool whose schema fits the arguments."""
+    names = {(t.get("function") or {}).get("name") for t in tools}
+    for m in reversed(list(_HARMONY.finditer(text))):
+        args = _trailing_json(m.group(2).strip())
+        if not isinstance(args, dict):
+            continue
+        name = m.group(1) if m.group(1) in names else match_tool(args, tools)
+        if name:
+            return name, args
+    return None, None
+
+
 def responses_to_chat(resp: dict, tools: list) -> dict:
     """Translate a Responses API answer into a chat.completion, recovering a tool call whose header was lost."""
     text, reasoning, calls = [], [], []
@@ -227,6 +245,14 @@ def responses_to_chat(resp: dict, tools: list) -> dict:
             calls.append({"id": f"call_rec_{int(time.time() * 1000)}", "type": "function",
                           "function": {"name": name, "arguments": json.dumps(args)}})
             recovered = True
+    joined = "".join(text)
+    if not calls and "<|channel|>" in joined:
+        # gpt-oss harmony markup leaked into the text: a tool call whose header the proxy did not parse
+        name, args = leaked_call(joined, tools)
+        if name:
+            calls.append({"id": f"call_rec_{int(time.time() * 1000)}", "type": "function",
+                          "function": {"name": name, "arguments": json.dumps(args)}})
+            text, recovered = [], True
     msg = {"role": "assistant", "content": "".join(text) or None}
     if reasoning:
         msg["reasoning_content"] = "\n".join(reasoning)
