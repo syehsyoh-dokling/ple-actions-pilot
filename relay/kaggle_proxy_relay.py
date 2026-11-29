@@ -312,7 +312,9 @@ class H(BaseHTTPRequestHandler):
             base, key = token()
             req = urllib.request.Request(base + ("/responses" if use_responses else "/chat/completions"), data=send,
                                          headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json",
-                                                  "User-Agent": "ple-relay/1.0"})  # Cloudflare (Groq) blocks urllib's default UA: error 1010
+                                                  "User-Agent": "ple-relay/1.0",  # Cloudflare (Groq) blocks urllib's default UA: error 1010
+                                                  # e.g. {"anthropic-workspace-id": ...} for a key not scoped to a workspace
+                                                  **json.loads(os.environ.get("UPSTREAM_HEADERS") or "{}")})
             try:
                 with urllib.request.urlopen(req, timeout=1800) as r:
                     ctype = r.headers.get("Content-Type", "application/json")

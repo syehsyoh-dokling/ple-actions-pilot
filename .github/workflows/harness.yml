@@ -25,8 +25,8 @@ on:
         description: "1 = capped turns (planner 2, worker 35, 1 fix round): a quick smoke test of model behaviour, not a score"
         default: "0"
       judge:
-        description: "judge for rubric/checks-judge tasks, on the Kaggle proxy (the leaderboard judges with Claude Opus 5.5, which the proxy does not serve; Claude Sonnet 5 is the nearest)"
-        default: "anthropic/claude-sonnet-5@default"
+        description: "judge for rubric/checks-judge tasks: claude-* = Anthropic API (the leaderboard judges with claude-opus-5-5); other ids = Kaggle proxy, e.g. anthropic/claude-sonnet-5@default"
+        default: "claude-opus-5-5"
       regrade_run:
         description: "regrade: id of an earlier harness-eval run whose artifacts are graded again with the judge above (the harness does not run)"
         default: ""
@@ -123,6 +123,9 @@ jobs:
           REPLAY_AFTER: ${{ inputs.replay_after }}
           REPLAY_INJECT: ${{ inputs.replay_inject }}
           REGRADE_RUN: ${{ inputs.regrade_run }}
+          JUDGE: ${{ inputs.judge }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          ANTHROPIC_WORKSPACE_ID: ${{ secrets.ANTHROPIC_WORKSPACE_ID }}
         run: |
           SERVED="$MODEL"
           RELAY_PORT=8001
@@ -171,8 +174,14 @@ jobs:
           echo "::add-mask::$JK"
           printf 'MODEL_API_KEY=%s\nMODEL_SERVER=127.0.0.1:8003\nGATE_ADDRESS=:8091\n' "$JK" > "$RUNNER_TEMP/jgate.env"
           echo "JUDGE_API_KEY=$JK" > "$RUNNER_TEMP/judge.env"
-          RELAY_API=chat nohup uv run --no-project --with kagglesdk python relay/kaggle_proxy_relay.py --port 8003 \
-            > "$RUNNER_TEMP/judge_relay.log" 2>&1 &
+          if [ -n "$ANTHROPIC_API_KEY" ] && [ "${JUDGE#claude-}" != "$JUDGE" ]; then   # the leaderboard's judge: Claude via Anthropic
+            JH=$(python3 -c 'import json,os;print(json.dumps({"anthropic-workspace-id": os.environ["ANTHROPIC_WORKSPACE_ID"]}) if os.environ.get("ANTHROPIC_WORKSPACE_ID") else "{}")')
+            UPSTREAM_BASE=https://api.anthropic.com/v1 UPSTREAM_KEY="$ANTHROPIC_API_KEY" UPSTREAM_HEADERS="$JH" \
+              nohup python3 relay/kaggle_proxy_relay.py --port 8003 > "$RUNNER_TEMP/judge_relay.log" 2>&1 &
+          else                                                                       # Kaggle proxy model
+            RELAY_API=chat nohup uv run --no-project --with kagglesdk python relay/kaggle_proxy_relay.py --port 8003 \
+              > "$RUNNER_TEMP/judge_relay.log" 2>&1 &
+          fi
           docker run -d --name jgate --network host --env-file "$RUNNER_TEMP/jgate.env" \
             -v "$PWD/relay/Caddyfile:/etc/caddy/Caddyfile:ro" caddy:2 caddy run --config /etc/caddy/Caddyfile --adapter caddyfile >/dev/null
           for i in $(seq 1 90); do
