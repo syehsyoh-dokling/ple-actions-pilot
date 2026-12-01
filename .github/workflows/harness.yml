@@ -254,6 +254,9 @@ jobs:
           echo "MIN_MAX_TOKENS=2048" >> "$RUNNER_TEMP/run.env"
           echo "QUOTA_GIVE_UP_SEC=600" >> "$RUNNER_TEMP/run.env"   # a spent Kaggle day quota: stop after 10 min, not 6 h
           [ "$MODEL" = "gpt-oss-120b" ] && echo "MAX_OUTPUT_TOKENS=16000" >> "$RUNNER_TEMP/run.env"
+          if [ "$MODEL" = "claude-sonnet-5" ]; then   # effort max thought through the whole 8k budget: empty replies
+            echo "REASONING_EFFORT=low" >> "$RUNNER_TEMP/run.env"; echo "MAX_OUTPUT_TOKENS=16000" >> "$RUNNER_TEMP/run.env"
+          fi
           [ "$FAST_DEV_TEST" = "1" ] && echo "FAST_DEV_TEST=1" >> "$RUNNER_TEMP/run.env"   # capped turns: smoke test only
           if [ "$MODEL" = "gemma-4-26b" ]; then        # Ollama slot is 64k: let the harness fit its prompts to it
             echo "MODEL_CONTEXT_TOKENS=65536" >> "$RUNNER_TEMP/run.env"; echo "MAX_OUTPUT_TOKENS=8192" >> "$RUNNER_TEMP/run.env"

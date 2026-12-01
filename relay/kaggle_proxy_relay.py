@@ -381,7 +381,9 @@ class H(BaseHTTPRequestHandler):
                             print(time.strftime("%H:%M:%S"), "recovered a tool call from reasoning text", flush=True)
                         data, ctype = json.dumps(conv).encode(), "application/json"
                     summarize(payload, data)
-                    if r.status == 200 and empty_answer(data) and attempt < 5:
+                    # not when the budget ran out (finish "length"): a model that thinks past max tokens does it again,
+                    # and each retry is billed in full (Sonnet 12-01 burned the day quota on 5x 8k-token retries)
+                    if r.status == 200 and empty_answer(data) and attempt < 5 and b'"length"' not in data:
                         # the Kaggle proxy drops gpt-oss output it cannot parse (message {}), though tokens were
                         # generated; sampling again usually yields a parsable turn
                         print(time.strftime("%H:%M:%S"), "upstream returned an empty message, retrying", flush=True)
