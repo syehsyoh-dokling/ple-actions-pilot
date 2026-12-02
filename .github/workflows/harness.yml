@@ -217,11 +217,25 @@ jobs:
       - name: Prepare entry
         env:
           MODEL: ${{ matrix.model }}
+          FAST_DEV_TEST: ${{ inputs.fast_dev_test }}
         run: |
           cp -r private/harness "$RUNNER_TEMP/entry"
           cd "$RUNNER_TEMP/entry"
           sed -i "s#^model_api: .*#model_api: openai-compatible/$SERVED#" submission.yaml
-          grep -E '^(name|model_api):' submission.yaml
+          # Dev-only harness settings reach serve.py only through submission.yaml env: (the kit drops other
+          # --env-file variables; until 12-02 every run.env setting here was ignored). gpt-oss gets none, so dev
+          # runs use the harness defaults exactly as the official run does.
+          EXTRA=""
+          case "$MODEL" in
+            claude-sonnet-5) EXTRA='  REASONING_EFFORT: "low"\n  MAX_OUTPUT_TOKENS: "16000"\n' ;;   # max effort: empty replies
+            gemma-4-26b)     EXTRA='  MODEL_CONTEXT_TOKENS: "65536"\n  MAX_OUTPUT_TOKENS: "8192"\n' ;;  # 64k Ollama slot
+          esac
+          [ "$FAST_DEV_TEST" = "1" ] && EXTRA="$EXTRA"'  FAST_DEV_TEST: "1"\n'
+          if [ -n "$EXTRA" ]; then
+            grep -q '^env:' submission.yaml && { echo "submission.yaml already has env:"; exit 1; }
+            printf 'env:\n%b' "$EXTRA" >> submission.yaml
+          fi
+          grep -E '^(name|model_api|env):|^  [A-Z_]+:' submission.yaml
           git init -q && git add -A && git -c user.name=eval -c user.email=eval@localhost commit -qm entry
 
       - name: Run ${{ matrix.task }} with ${{ matrix.model }}
@@ -251,16 +265,8 @@ jobs:
             ART=(--artifacts "$RUNNER_TEMP/entry")
           fi
           echo "HF_TOKEN=$HF_TOKEN" >> "$RUNNER_TEMP/run.env"
-          echo "MIN_MAX_TOKENS=2048" >> "$RUNNER_TEMP/run.env"
-          echo "QUOTA_GIVE_UP_SEC=600" >> "$RUNNER_TEMP/run.env"   # a spent Kaggle day quota: stop after 10 min, not 6 h
-          [ "$MODEL" = "gpt-oss-120b" ] && echo "MAX_OUTPUT_TOKENS=16000" >> "$RUNNER_TEMP/run.env"
-          if [ "$MODEL" = "claude-sonnet-5" ]; then   # effort max thought through the whole 8k budget: empty replies
-            echo "REASONING_EFFORT=low" >> "$RUNNER_TEMP/run.env"; echo "MAX_OUTPUT_TOKENS=16000" >> "$RUNNER_TEMP/run.env"
-          fi
-          [ "$FAST_DEV_TEST" = "1" ] && echo "FAST_DEV_TEST=1" >> "$RUNNER_TEMP/run.env"   # capped turns: smoke test only
-          if [ "$MODEL" = "gemma-4-26b" ]; then        # Ollama slot is 64k: let the harness fit its prompts to it
-            echo "MODEL_CONTEXT_TOKENS=65536" >> "$RUNNER_TEMP/run.env"; echo "MAX_OUTPUT_TOKENS=8192" >> "$RUNNER_TEMP/run.env"
-          fi
+          # Harness settings do NOT go here: the kit passes only model variables from --env-file to the serve container
+          # (kit/check.py runtime()). They are written to the entry's submission.yaml env: in "Prepare entry".
           cd ple-kit
           start=$(date +%s)
           if [ -n "$REGRADE_RUN" ]; then
