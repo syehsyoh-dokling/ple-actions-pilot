@@ -25,6 +25,38 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 ALIASES = {"gpt-oss-120b": "openai/gpt-oss-120b", "gpt-oss:120b": "openai/gpt-oss-120b"}
 _lock = threading.Lock()
 _tok = {"base": None, "key": None, "exp": 0.0}
+# Kaggle accounts, in order of use: KAGGLE_API_TOKEN, then KAGGLE_API_TOKEN_2, _3 ... (each has its own daily quota).
+# When the proxy answers 403 "exceeds your quota" the relay moves to the next account; an account spent more than
+# RETRY_SPENT_SEC ago is tried again (its quota may have come back).
+ACCOUNTS = [v for v in [os.environ.get("KAGGLE_API_TOKEN")] + [os.environ.get(f"KAGGLE_API_TOKEN_{i}") for i in range(2, 6)]
+            if v and v.strip()]
+RETRY_SPENT_SEC = float(os.environ.get("RETRY_SPENT_SEC", "3600"))
+_acct = {"i": 0, "spent": {}}   # current account index; index -> time its quota ran out
+
+
+def quota_spent(code: int, data: bytes) -> bool:
+    low = data.lower()
+    return code == 403 and (b"exceeds your" in low or b"quota" in low)
+
+
+def next_account() -> bool:
+    """Marks the current account spent and moves to the next usable one; False when every account is spent."""
+    with _lock:
+        now = time.time()
+        _acct["spent"][_acct["i"]] = now
+        n = len(ACCOUNTS)
+        for step in range(1, n + 1):
+            j = (_acct["i"] + step) % n
+            t = _acct["spent"].get(j)
+            if j != _acct["i"] and (t is None or now - t > RETRY_SPENT_SEC):
+                _acct["i"] = j
+                _acct["spent"].pop(j, None)
+                _tok["exp"] = 0          # mint a proxy token for the new account
+                print(time.strftime("%H:%M:%S"), f"quota spent on account {(_acct['i'] - step) % n + 1};"
+                      f" switched to account {j + 1} of {n}", flush=True)
+                return True
+        print(time.strftime("%H:%M:%S"), f"quota spent on every account ({n})", flush=True)
+        return False
 
 
 def token():
@@ -35,12 +67,14 @@ def token():
         if time.time() > _tok["exp"] - 600:
             from kagglesdk import KaggleClient
             from kagglesdk.models.types.model_proxy_api_service import ApiCreateDefaultModelProxyTokenRequest
-            with KaggleClient() as c:
+            api = ACCOUNTS[_acct["i"]] if ACCOUNTS else None
+            with KaggleClient(api_token=api) as c:
                 t = c.models.model_proxy_api_client.create_default_model_proxy_token(
                     ApiCreateDefaultModelProxyTokenRequest())
             _tok.update(base=t.base_uri.rstrip("/") + "/openapi", key=t.token,
                         exp=calendar.timegm(t.expiry_time.utctimetuple()))
-            print(time.strftime("%H:%M:%S"), "minted proxy token, expires", t.expiry_time, flush=True)
+            print(time.strftime("%H:%M:%S"), f"minted proxy token (account {_acct['i'] + 1} of"
+                  f" {max(1, len(ACCOUNTS))}), expires", t.expiry_time, flush=True)
         return _tok["base"], _tok["key"]
 
 
@@ -409,6 +443,9 @@ class H(BaseHTTPRequestHandler):
                 if e.code == 401:
                     _tok["exp"] = 0          # force re-mint and retry
                     continue
+                if (not os.environ.get("UPSTREAM_BASE") and len(ACCOUNTS) > 1 and quota_spent(e.code, data)
+                        and next_account()):
+                    continue                 # same request on the next Kaggle account
                 if e.code in (429, 500, 502, 503, 504) and attempt < 5:
                     time.sleep(10 * (attempt + 1))
                     continue
