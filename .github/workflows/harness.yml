@@ -120,6 +120,7 @@ jobs:
         env:
           KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
           KAGGLE_API_TOKEN_2: ${{ secrets.KAGGLE_API_TOKEN_2 }}   # second account: the relay moves to it when the first one's quota is spent
+          KAGGLE_API_TOKEN_3: ${{ secrets.KAGGLE_API_TOKEN_3 }}   # third account (dessy): used when the first two are spent
           GOOGLE_API_KEY: ${{ secrets.GOOGLE_API_KEY }}
           PLE_GATE_KEY: ${{ secrets.PLE_GATE_KEY }}
           GEMMA_BASE_URL: ${{ secrets.GEMMA_BASE_URL }}
