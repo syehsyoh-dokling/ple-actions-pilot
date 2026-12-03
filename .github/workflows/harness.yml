@@ -261,10 +261,17 @@ jobs:
             mkdir -p "$RUNNER_TEMP/rg"
             gh run download "$REGRADE_RUN" -R "$GITHUB_REPOSITORY" -n "enc-$TASK-$MODEL" -D "$RUNNER_TEMP/rg"
             openssl enc -d -aes-256-cbc -pbkdf2 -pass env:RESULTS_KEY -in "$RUNNER_TEMP/rg/results.tgz.enc" \
-              | tar -xzf - -C "$RUNNER_TEMP/rg" out/artifacts
-            rm -rf "$RUNNER_TEMP/entry/artifacts"; cp -r "$RUNNER_TEMP/rg/out/artifacts" "$RUNNER_TEMP/entry/artifacts"
-            ls "$RUNNER_TEMP/entry/artifacts"
-            ART=(--artifacts "$RUNNER_TEMP/entry")
+              | tar -xzf - -C "$RUNNER_TEMP/rg" out
+            # a task whose judge grading failed was never exported to artifacts/: grade its run again from the
+            # deliverables its harness left (eval/run.py --regrade <run dir>); otherwise grade the exported artifacts/
+            if python3 -c 'import json,sys; t=json.load(open(sys.argv[1]))["tasks"]; sys.exit(0 if any(r.get("kind")=="grader failed" for r in t) else 1)' "$RUNNER_TEMP/rg/out/results.json" 2>/dev/null; then
+              rm -rf "$GITHUB_WORKSPACE/out"; cp -r "$RUNNER_TEMP/rg/out" "$GITHUB_WORKSPACE/out"
+              ART=(--regrade "$GITHUB_WORKSPACE/out")
+            else
+              rm -rf "$RUNNER_TEMP/entry/artifacts"; cp -r "$RUNNER_TEMP/rg/out/artifacts" "$RUNNER_TEMP/entry/artifacts"
+              ART=(--artifacts "$RUNNER_TEMP/entry" --tasks "$TASK" --out "$GITHUB_WORKSPACE/out")
+            fi
+            echo "regrade mode: ${ART[0]}"
           fi
           echo "HF_TOKEN=$HF_TOKEN" >> "$RUNNER_TEMP/run.env"
           # Harness settings do NOT go here: the kit passes only model variables from --env-file to the serve container
@@ -272,8 +279,8 @@ jobs:
           cd ple-kit
           start=$(date +%s)
           if [ -n "$REGRADE_RUN" ]; then
-            uv run python eval/run.py "${ART[@]}" --env-file "$RUNNER_TEMP/run.env" --tasks "$TASK" \
-              --out "$GITHUB_WORKSPACE/out" > "$RUNNER_TEMP/eval.log" 2>&1 || echo "eval/run.py exit $?"
+            uv run python eval/run.py "${ART[@]}" --env-file "$RUNNER_TEMP/run.env" \
+              > "$RUNNER_TEMP/eval.log" 2>&1 || echo "eval/run.py exit $?"
           else
             uv run python eval/run.py "$RUNNER_TEMP/entry" --env-file "$RUNNER_TEMP/run.env" \
               --model-base-url http://localhost:8090/v1 --tasks "$TASK" --out "$GITHUB_WORKSPACE/out" --no-export \
