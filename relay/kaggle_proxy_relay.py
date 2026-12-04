@@ -36,7 +36,10 @@ _acct = {"i": 0, "spent": {}}   # current account index; index -> time its quota
 
 def quota_spent(code: int, data: bytes) -> bool:
     low = data.lower()
-    return code == 403 and (b"exceeds your" in low or b"quota" in low)
+    # 404 "requested model ... was not found" for a model the other accounts serve: this account lost proxy access
+    # (dessy 12-04 22:06Z: every model 404 while its quota was unused) - move on like a spent quota
+    return (code == 403 and (b"exceeds your" in low or b"quota" in low)) or (
+        code == 404 and b"requested model" in low and b"not found" in low)
 
 
 def next_account() -> bool:
