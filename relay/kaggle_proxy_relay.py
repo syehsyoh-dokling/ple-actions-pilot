@@ -199,6 +199,9 @@ def chat_to_responses(body: dict) -> dict:
         out["max_output_tokens"] = limit
     if body.get("reasoning_effort"):
         out["reasoning"] = {"effort": body["reasoning_effort"]}
+    for k in ("temperature", "top_p"):   # sampling settings pass through (the harness freezes extraction calls)
+        if body.get(k) is not None:
+            out[k] = body[k]
     if body.get("tool_choice") in ("auto", "none", "required"):
         out["tool_choice"] = body["tool_choice"]
     if not out["tools"]:
