@@ -254,6 +254,8 @@ jobs:
             exit 0
           fi
           sed -i "s#^model_api: .*#model_api: openai-compatible/$SERVED#" submission.yaml
+          # openai-compatible needs a model_base_url in the file (kit/models.py); --model-base-url overrides it
+          grep -q '^model_base_url:' submission.yaml || sed -i '/^model_api: /a model_base_url: https://llm.example.org/v1' submission.yaml
           # Dev-only harness settings reach serve.py only through submission.yaml env: (the kit drops other
           # --env-file variables; until 12-02 every run.env setting here was ignored). gpt-oss gets none, so dev
           # runs use the harness defaults exactly as the official run does.
@@ -352,6 +354,7 @@ jobs:
             echo "== replay"; grep -E "DIVERGED|replay of" "$RUNNER_TEMP/replay.log" | cut -c1-200
             curl -s http://127.0.0.1:8001/replay/state; echo
           fi
+          mkdir -p "$GITHUB_WORKSPACE/out"   # keep eval.log even when eval/run.py fails before it makes out/
           for f in eval.log relay.log replay.log judge_relay.log; do
             if [ -f "$RUNNER_TEMP/$f" ]; then cp "$RUNNER_TEMP/$f" "$GITHUB_WORKSPACE/out/" || true; fi
           done
