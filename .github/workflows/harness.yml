@@ -30,6 +30,12 @@ on:
       regrade_run:
         description: "regrade: id of an earlier harness-eval run whose artifacts are graded again with the judge above (the harness does not run)"
         default: ""
+      official:
+        description: "1 = entry run: submission.yaml untouched (google-cloud/gpt-oss-120b via MODEL_PROXY_URL), artifacts merged into one encrypted artifacts/ by the merge job"
+        default: "0"
+      harness_ref:
+        description: "private harness commit to run (empty = default branch); pin it for an official run so every task uses the same tree"
+        default: ""
 
 permissions:
   contents: read
@@ -70,6 +76,20 @@ jobs:
           repository: syehsyoh-dokling/ple-actions-private
           ssh-key: ${{ secrets.HARNESS_DEPLOY_KEY }}
           path: private
+          ref: ${{ inputs.harness_ref }}
+
+      - name: Check official run settings
+        if: inputs.official == '1'
+        env:
+          MODEL: ${{ matrix.model }}
+          FAST_DEV_TEST: ${{ inputs.fast_dev_test }}
+          REPLAY_RUN: ${{ inputs.replay_run }}
+          REGRADE_RUN: ${{ inputs.regrade_run }}
+        run: |
+          grep -q '^model_api: google-cloud/gpt-oss-120b$' private/harness/submission.yaml || { echo "submission.yaml is not google-cloud/gpt-oss-120b"; exit 1; }
+          [ "$MODEL" = "gpt-oss-120b" ] || { echo "official run needs model gpt-oss-120b"; exit 1; }
+          [ "$FAST_DEV_TEST" != "1" ] && [ -z "$REPLAY_RUN" ] && [ -z "$REGRADE_RUN" ] || { echo "official run: no fast/replay/regrade"; exit 1; }
+          echo "harness commit: $(git -C private rev-parse HEAD)"
 
       - name: Runner
         # A footing run on 11-30 started with 87 GB free and still failed all 3 attempts with "No space left on
@@ -224,9 +244,15 @@ jobs:
         env:
           MODEL: ${{ matrix.model }}
           FAST_DEV_TEST: ${{ inputs.fast_dev_test }}
+          OFFICIAL: ${{ inputs.official }}
         run: |
           cp -r private/harness "$RUNNER_TEMP/entry"
           cd "$RUNNER_TEMP/entry"
+          if [ "$OFFICIAL" = "1" ]; then   # the entry exactly as it will be submitted: its manifest records this tree
+            grep -E '^(name|model_api|env):|^  [A-Z_]+:' submission.yaml
+            git init -q && git add -A && git -c user.name=eval -c user.email=eval@localhost commit -qm entry
+            exit 0
+          fi
           sed -i "s#^model_api: .*#model_api: openai-compatible/$SERVED#" submission.yaml
           # Dev-only harness settings reach serve.py only through submission.yaml env: (the kit drops other
           # --env-file variables; until 12-02 every run.env setting here was ignored). gpt-oss gets none, so dev
@@ -252,11 +278,21 @@ jobs:
           FAST_DEV_TEST: ${{ inputs.fast_dev_test }}
           JUDGE: ${{ inputs.judge }}
           REGRADE_RUN: ${{ inputs.regrade_run }}
+          OFFICIAL: ${{ inputs.official }}
           RESULTS_KEY: ${{ secrets.RESULTS_KEY }}
           GH_TOKEN: ${{ github.token }}
         run: |
           umask 077
-          grep '^MODEL_API_KEY=' "$RUNNER_TEMP/gate.env" > "$RUNNER_TEMP/run.env"
+          MB=(--model-base-url http://localhost:8090/v1)
+          if [ "$OFFICIAL" = "1" ]; then
+            # google-cloud/gpt-oss-120b reached through a local proxy serving the google-cloud names (docs/models.md):
+            # gate :8090 -> relay -> Kaggle Model Proxy openai/gpt-oss-120b
+            sed -n 's/^MODEL_API_KEY=/MODEL_PROXY_KEY=/p' "$RUNNER_TEMP/gate.env" > "$RUNNER_TEMP/run.env"
+            echo "MODEL_PROXY_URL=http://localhost:8090" >> "$RUNNER_TEMP/run.env"
+            MB=()
+          else
+            grep '^MODEL_API_KEY=' "$RUNNER_TEMP/gate.env" > "$RUNNER_TEMP/run.env"
+          fi
           cat "$RUNNER_TEMP/judge.env" >> "$RUNNER_TEMP/run.env"
           echo "JUDGE_BASE_URL=http://localhost:8091/v1" >> "$RUNNER_TEMP/run.env"
           echo "JUDGE_MODEL=$JUDGE" >> "$RUNNER_TEMP/run.env"
@@ -287,7 +323,7 @@ jobs:
               > "$RUNNER_TEMP/eval.log" 2>&1 || echo "eval/run.py exit $?"
           else
             uv run python eval/run.py "$RUNNER_TEMP/entry" --env-file "$RUNNER_TEMP/run.env" \
-              --model-base-url http://localhost:8090/v1 --tasks "$TASK" --out "$GITHUB_WORKSPACE/out" --no-export \
+              "${MB[@]}" --tasks "$TASK" --out "$GITHUB_WORKSPACE/out" --no-export \
               > "$RUNNER_TEMP/eval.log" 2>&1 || echo "eval/run.py exit $?"
           fi
           grep -iE "judged by|judge" "$RUNNER_TEMP/eval.log" | grep -v -i key | cut -c1-200 | head -3
@@ -365,3 +401,43 @@ jobs:
           path: ${{ runner.temp }}/bcache
           key: ple-build-v1-${{ matrix.task }}-${{ hashFiles('private/harness/**') }}
           retention-days: 7
+
+  merge:
+    # official=1 only: one artifacts/ for the entry from every task job of this run (kit import + validation)
+    needs: [plan, run]
+    if: always() && inputs.official == '1'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Get the private harness (same commit as the run)
+        uses: actions/checkout@v4
+        with:
+          repository: syehsyoh-dokling/ple-actions-private
+          ssh-key: ${{ secrets.HARNESS_DEPLOY_KEY }}
+          path: private
+          ref: ${{ inputs.harness_ref }}
+
+      - name: Get the PLE kit (pinned)
+        run: |
+          git clone -q https://github.com/google-research/ple.git ple-kit
+          git -C ple-kit checkout -q 8320f04
+
+      - uses: astral-sh/setup-uv@v6
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: enc-*-gpt-oss-120b
+          path: dl
+
+      - name: Merge and validate artifacts
+        env:
+          RESULTS_KEY: ${{ secrets.RESULTS_KEY }}
+        run: |
+          echo "harness commit: $(git -C private rev-parse HEAD)"
+          cd ple-kit && bash ../tools/merge_official.sh "$GITHUB_WORKSPACE/dl" "$GITHUB_WORKSPACE/private/harness"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: enc-official-artifacts
+          path: ${{ runner.temp }}/official.tgz.enc
