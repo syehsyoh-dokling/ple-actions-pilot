@@ -349,7 +349,7 @@ jobs:
           # (kit/check.py runtime()). They are written to the entry's submission.yaml env: in "Prepare entry".
           cd ple-kit
           start=$(date +%s)
-          if [ -n "$REGRADE_RUN" ]; then
+          if [ ${#ART[@]} -gt 0 ]; then                # regrade_run or grade_pkg: grading only, the harness does not run
             uv run python eval/run.py "${ART[@]}" --env-file "$RUNNER_TEMP/run.env" \
               > "$RUNNER_TEMP/eval.log" 2>&1 || echo "eval/run.py exit $?"
           else
