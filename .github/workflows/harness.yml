@@ -10,7 +10,7 @@ on:
         description: "comma-separated dev task ids"
         default: "wind-diaphragm-shear,seismic-diaphragm-shear"
       models:
-        description: "comma-separated models: gpt-oss-120b, gemini-3.8-flash, gemma-4-26b-a4b-it (Gemini API), gemma-4-26b (Kaggle GPU server), gpt-oss-20b (Kaggle GPU server, Ollama 128k ctx), claude-sonnet-5 (Kaggle proxy, ceiling check only)"
+        description: "comma-separated models: claude-haiku-5-5 / claude-opus-* (Anthropic API, dev check), gpt-oss-120b, gemini-3.8-flash, gemma-4-26b-a4b-it (Gemini API), gemma-4-26b (Kaggle GPU server), gpt-oss-20b (Kaggle GPU server, Ollama 128k ctx), claude-sonnet-5 (Kaggle proxy, ceiling check only)"
         default: "gpt-oss-120b,gemini-3.8-flash"
       replay_run:
         description: "replay: id of an earlier harness-eval run whose recorded model calls answer the harness (empty = live model)"
@@ -183,6 +183,10 @@ jobs:
               # no submission.yaml overrides: the harness treats it exactly like gpt-oss-120b (effort, output, caps)
               export UPSTREAM_BASE="$OSS20B_BASE_URL" UPSTREAM_KEY="$PLE_GATE_KEY"; SERVED="gpt-oss:20b" ;;
             gemini-*|gemma-*) export UPSTREAM_BASE=https://generativelanguage.googleapis.com/v1beta/openai UPSTREAM_KEY="$GOOGLE_API_KEY" ;;
+            claude-haiku-*|claude-opus-*)                      # Anthropic API (OpenAI-compatible endpoint): a dev check
+              [ -n "$ANTHROPIC_API_KEY" ] || { echo "no ANTHROPIC_API_KEY secret"; exit 1; }   # that the harness works
+              UPSTREAM_HEADERS=$(python3 -c 'import json,os;print(json.dumps({"anthropic-workspace-id": os.environ["ANTHROPIC_WORKSPACE_ID"]}) if os.environ.get("ANTHROPIC_WORKSPACE_ID") else "{}")')
+              export UPSTREAM_BASE=https://api.anthropic.com/v1 UPSTREAM_KEY="$ANTHROPIC_API_KEY" UPSTREAM_HEADERS ;;
             *) echo "unknown model $MODEL"; exit 1 ;;
           esac
           echo "SERVED=$SERVED" >> "$GITHUB_ENV"
