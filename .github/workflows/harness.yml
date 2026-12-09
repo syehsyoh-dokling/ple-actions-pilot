@@ -39,6 +39,9 @@ on:
       entry:
         description: "empty = our private harness; a ple-kit sample_submissions name (e.g. minimal) = that baseline, unchanged, for comparison"
         default: ""
+      grade_pkg:
+        description: "dev measurement: grade an encrypted artifacts/ tgz from the private repo's devgrade/ folder (no harness run); set harness_ref to the commit its manifest names"
+        default: ""
 
 permissions:
   contents: read
@@ -156,6 +159,7 @@ jobs:
           REPLAY_AFTER: ${{ inputs.replay_after }}
           REPLAY_INJECT: ${{ inputs.replay_inject }}
           REGRADE_RUN: ${{ inputs.regrade_run }}
+          GRADE_PKG: ${{ inputs.grade_pkg }}
           JUDGE: ${{ inputs.judge }}
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           ANTHROPIC_WORKSPACE_ID: ${{ secrets.ANTHROPIC_WORKSPACE_ID }}
@@ -238,7 +242,7 @@ jobs:
             [ "$j" = "200" ] && break; sleep 2
           done
           echo "judge gate=$j"
-          if [ -n "$REPLAY_RUN" ] || [ -n "$REGRADE_RUN" ]; then   # a probe call would not be in the recording
+          if [ -n "$REPLAY_RUN" ] || [ -n "$REGRADE_RUN" ] || [ -n "$GRADE_PKG" ]; then   # a probe call would not be in the recording
             [ "$g" = "200" ] && exit 0 || exit 1
           fi
           code=$(curl -s -o probe.json -w '%{http_code}' -m 300 -H "Authorization: Bearer $GK" -H 'Content-Type: application/json' \
@@ -293,6 +297,7 @@ jobs:
           FAST_DEV_TEST: ${{ inputs.fast_dev_test }}
           JUDGE: ${{ inputs.judge }}
           REGRADE_RUN: ${{ inputs.regrade_run }}
+          GRADE_PKG: ${{ inputs.grade_pkg }}
           OFFICIAL: ${{ inputs.official }}
           RESULTS_KEY: ${{ secrets.RESULTS_KEY }}
           GH_TOKEN: ${{ github.token }}
@@ -327,6 +332,17 @@ jobs:
               ART=(--artifacts "$RUNNER_TEMP/entry" --tasks "$TASK" --out "$GITHUB_WORKSPACE/out")
             fi
             echo "regrade mode: ${ART[0]}"
+          fi
+          if [ -n "$GRADE_PKG" ]; then                # grade a prepared artifacts/ package; the harness does not run
+            mkdir -p "$RUNNER_TEMP/gp"
+            # devgrade/ lives on the private repo's main branch; the checkout is at harness_ref (the manifest's tree)
+            git -C "$GITHUB_WORKSPACE/private" fetch -q --depth 1 origin main
+            git -C "$GITHUB_WORKSPACE/private" show "FETCH_HEAD:devgrade/$GRADE_PKG" > "$RUNNER_TEMP/gp/pkg.enc"
+            openssl enc -d -aes-256-cbc -pbkdf2 -pass env:RESULTS_KEY -in "$RUNNER_TEMP/gp/pkg.enc" \
+              | tar -xzf - -C "$RUNNER_TEMP/gp"
+            rm -rf "$RUNNER_TEMP/entry/artifacts"; cp -r "$RUNNER_TEMP/gp/artifacts" "$RUNNER_TEMP/entry/artifacts"
+            ART=(--artifacts "$RUNNER_TEMP/entry" --tasks "$TASK" --out "$GITHUB_WORKSPACE/out")
+            echo "grade package mode: $GRADE_PKG"
           fi
           echo "HF_TOKEN=$HF_TOKEN" >> "$RUNNER_TEMP/run.env"
           # Harness settings do NOT go here: the kit passes only model variables from --env-file to the serve container
