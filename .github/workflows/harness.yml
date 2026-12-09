@@ -36,6 +36,9 @@ on:
       harness_ref:
         description: "private harness commit to run (empty = default branch); pin it for an official run so every task uses the same tree"
         default: ""
+      entry:
+        description: "empty = our private harness; a ple-kit sample_submissions name (e.g. minimal) = that baseline, unchanged, for comparison"
+        default: ""
 
 permissions:
   contents: read
@@ -249,8 +252,14 @@ jobs:
           MODEL: ${{ matrix.model }}
           FAST_DEV_TEST: ${{ inputs.fast_dev_test }}
           OFFICIAL: ${{ inputs.official }}
+          ENTRY: ${{ inputs.entry }}
         run: |
-          cp -r private/harness "$RUNNER_TEMP/entry"
+          if [ -n "$ENTRY" ]; then   # a kit baseline (no engines, no canon) as shipped, model swapped below
+            [ "$OFFICIAL" = "1" ] && { echo "official run needs our harness"; exit 1; }
+            cp -r "ple-kit/sample_submissions/$ENTRY" "$RUNNER_TEMP/entry"
+          else
+            cp -r private/harness "$RUNNER_TEMP/entry"
+          fi
           cd "$RUNNER_TEMP/entry"
           if [ "$OFFICIAL" = "1" ]; then   # the entry exactly as it will be submitted: its manifest records this tree
             grep -E '^(name|model_api|env):|^  [A-Z_]+:' submission.yaml
