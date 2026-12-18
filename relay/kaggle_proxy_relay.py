@@ -42,10 +42,16 @@ def quota_spent(code: int, data: bytes) -> bool:
         code == 404 and b"requested model" in low and b"not found" in low)
 
 
-def next_account() -> bool:
-    """Marks the current account spent and moves to the next usable one; False when every account is spent."""
+def next_account(used: int | None = None) -> bool:
+    """Marks the account a failed request used as spent and moves to the next usable one; False when every account
+    is spent. Requests run in parallel: when another request has already moved past `used`, the current account
+    was never tried by this one, so it is kept and the request is retried on it (12-19: account 3 was marked spent
+    in the second it was minted by the late 403s of account 2, and never served a call)."""
     with _lock:
         now = time.time()
+        if used is not None and used != _acct["i"]:
+            _acct["spent"].setdefault(used, now)
+            return True
         _acct["spent"][_acct["i"]] = now
         n = len(ACCOUNTS)
         for step in range(1, n + 1):
@@ -392,6 +398,7 @@ class H(BaseHTTPRequestHandler):
         use_responses = not os.environ.get("UPSTREAM_BASE") and os.environ.get("RELAY_API", "responses") == "responses"
         send = json.dumps(chat_to_responses(b)).encode() if use_responses else payload
         for attempt in range(6):
+            used = _acct["i"]            # the account this attempt bills (a failure marks only this one spent)
             base, key = token()
             req = urllib.request.Request(base + ("/responses" if use_responses else "/chat/completions"), data=send,
                                          headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json",
@@ -449,9 +456,12 @@ class H(BaseHTTPRequestHandler):
                 if e.code == 401:
                     _tok["exp"] = 0          # force re-mint and retry
                     continue
-                if (not os.environ.get("UPSTREAM_BASE") and len(ACCOUNTS) > 1 and quota_spent(e.code, data)
-                        and next_account()):
-                    continue                 # same request on the next Kaggle account
+                if not os.environ.get("UPSTREAM_BASE") and len(ACCOUNTS) > 1 and quota_spent(e.code, data):
+                    # what the upstream said (no secret in it): a day quota and a per-minute cap read alike here
+                    reason = re.sub(rb"\s+", b" ", data[:240]).decode("utf-8", "replace")
+                    print(time.strftime("%H:%M:%S"), f"account {used + 1}: HTTP {e.code} {reason}", flush=True)
+                    if next_account(used):
+                        continue             # same request on the next Kaggle account
                 if e.code in (429, 500, 502, 503, 504) and attempt < 5:
                     time.sleep(10 * (attempt + 1))
                     continue
