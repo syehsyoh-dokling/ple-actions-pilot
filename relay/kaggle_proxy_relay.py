@@ -124,7 +124,12 @@ def _mint_for(j: int):
     except Exception as e:  # noqa: BLE001
         code = getattr(getattr(e, "response", None), "status_code", None)
         m["wait"] = min(300.0, max(30.0, m["wait"] * 2))
-        m["until"] = time.time() + m["wait"] * random.uniform(1.0, 1.5)   # parallel jobs must not return together
+        try:                    # Kaggle says how long the limit lasts (12-23: 6260 s): asking earlier is pointless
+            told = float((getattr(getattr(e, "response", None), "headers", None) or {}).get("Retry-After") or 0)
+        except (TypeError, ValueError):
+            told = 0.0
+        pause = max(m["wait"], told)
+        m["until"] = time.time() + pause + m["wait"] * random.uniform(0.0, 0.5)   # parallel jobs must not return together
         m["err"] = f"{type(e).__name__} {code or ''}".strip()
         print(time.strftime("%H:%M:%S"), f"token refused for account {j + 1}: {m['err']};"
               f" paused {m['until'] - time.time():.0f} s", flush=True)
