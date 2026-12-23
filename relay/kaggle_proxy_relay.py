@@ -15,6 +15,7 @@ import argparse
 import calendar
 import json
 import os
+import random
 import re
 import threading
 import time
@@ -24,13 +25,18 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 ALIASES = {"gpt-oss-120b": "openai/gpt-oss-120b", "gpt-oss:120b": "openai/gpt-oss-120b"}
 _lock = threading.Lock()
-_tok = {"base": None, "key": None, "exp": 0.0}
+_toks = {}          # account index -> {"base", "key", "exp"}: kept per account, so a switch back mints nothing
+_mint = {}          # account index -> {"until": no mint before this time, "wait": last pause}
+# renew this long before expiry; random, since Kaggle hands every parallel job the same token (same expiry)
+RENEW_SEC = random.uniform(90, 300)
+LAST_SEC = 45       # keep serving a token until this close to expiry when it cannot be renewed
 # Kaggle accounts, in order of use: KAGGLE_API_TOKEN, then KAGGLE_API_TOKEN_2, _3 ... (each has its own daily quota).
 # When the proxy answers 403 "exceeds your quota" the relay moves to the next account; an account spent more than
 # RETRY_SPENT_SEC ago is tried again (its quota may have come back).
 ACCOUNTS = [v for v in [os.environ.get("KAGGLE_API_TOKEN")] + [os.environ.get(f"KAGGLE_API_TOKEN_{i}") for i in range(2, 6)]
             if v and v.strip()]
 RETRY_SPENT_SEC = float(os.environ.get("RETRY_SPENT_SEC", "3600"))
+MINT_WAIT_SEC = float(os.environ.get("MINT_WAIT_SEC", "900"))   # how long one request waits for a proxy token
 _acct = {"i": 0, "spent": {}}   # current account index; index -> time its quota ran out
 
 
@@ -60,7 +66,6 @@ def next_account(used: int | None = None) -> bool:
             if j != _acct["i"] and (t is None or now - t > RETRY_SPENT_SEC):
                 _acct["i"] = j
                 _acct["spent"].pop(j, None)
-                _tok["exp"] = 0          # mint a proxy token for the new account
                 print(time.strftime("%H:%M:%S"), f"quota spent on account {(_acct['i'] - step) % n + 1};"
                       f" switched to account {j + 1} of {n}", flush=True)
                 return True
@@ -69,22 +74,75 @@ def next_account(used: int | None = None) -> bool:
 
 
 def token():
+    """(account index, base url, key) for the next request; raises MintRefused when no account has a token."""
     # Any other OpenAI-compatible upstream (e.g. Groq): UPSTREAM_BASE=https://api.groq.com/openai/v1 + UPSTREAM_KEY
     if os.environ.get("UPSTREAM_BASE"):
-        return os.environ["UPSTREAM_BASE"].rstrip("/"), os.environ.get("UPSTREAM_KEY", "")
+        return _acct["i"], os.environ["UPSTREAM_BASE"].rstrip("/"), os.environ.get("UPSTREAM_KEY", "")
     with _lock:
-        if time.time() > _tok["exp"] - 600:
-            from kagglesdk import KaggleClient
-            from kagglesdk.models.types.model_proxy_api_service import ApiCreateDefaultModelProxyTokenRequest
-            api = ACCOUNTS[_acct["i"]] if ACCOUNTS else None
-            with KaggleClient(api_token=api) as c:
-                t = c.models.model_proxy_api_client.create_default_model_proxy_token(
-                    ApiCreateDefaultModelProxyTokenRequest())
-            _tok.update(base=t.base_uri.rstrip("/") + "/openapi", key=t.token,
-                        exp=calendar.timegm(t.expiry_time.utctimetuple()))
-            print(time.strftime("%H:%M:%S"), f"minted proxy token (account {_acct['i'] + 1} of"
-                  f" {max(1, len(ACCOUNTS))}), expires", t.expiry_time, flush=True)
-        return _tok["base"], _tok["key"]
+        i, now = _acct["i"], time.time()
+        n = max(1, len(ACCOUNTS))
+        order = [i] + [j for j in ((i + k) % n for k in range(1, n))
+                       if now - _acct["spent"].get(j, 0) > RETRY_SPENT_SEC]
+        err = None
+        for j in order:
+            t = _toks.get(j)
+            if t and now < t["exp"] - RENEW_SEC:
+                break
+            err = _mint_for(j) or err
+            t = _toks.get(j)
+            if t and now < t["exp"] - LAST_SEC:
+                break
+        else:
+            # every usable account refuses a new token: say when to come back instead of asking again at once
+            until = min(_mint[j]["until"] for j in order if j in _mint)
+            raise MintRefused(max(1.0, until - time.time()), err)
+        if j != i:
+            print(time.strftime("%H:%M:%S"), f"no proxy token for account {i + 1}; using account {j + 1} of {n}", flush=True)
+            _acct["i"] = j
+            _acct["spent"].pop(j, None)
+        return j, t["base"], t["key"]
+
+
+class MintRefused(Exception):
+    """No account could mint a proxy token; `wait` seconds until the next attempt is allowed."""
+
+    def __init__(self, wait, cause):
+        super().__init__(f"no proxy token, next attempt in {wait:.0f} s ({cause})")
+        self.wait = wait
+
+
+def _mint_for(j: int):
+    """Mints a proxy token for account j (the caller holds _lock). Kaggle limits how often one may be minted (429), and
+    asking again at once keeps the limit in force (12-23: 24 of 29 live tasks lost, up to 4199 refusals in one job),
+    so a refusal pauses minting for this account: 30 s, doubling to 300 s. Returns the error text, or None."""
+    m = _mint.setdefault(j, {"until": 0.0, "wait": 0.0})
+    if time.time() < m["until"]:
+        return m.get("err") or "minting is paused"
+    try:
+        t = _create_token(ACCOUNTS[j] if ACCOUNTS else None)
+        exp = calendar.timegm(t.expiry_time.utctimetuple())
+    except Exception as e:  # noqa: BLE001
+        code = getattr(getattr(e, "response", None), "status_code", None)
+        m["wait"] = min(300.0, max(30.0, m["wait"] * 2))
+        m["until"] = time.time() + m["wait"] * random.uniform(1.0, 1.5)   # parallel jobs must not return together
+        m["err"] = f"{type(e).__name__} {code or ''}".strip()
+        print(time.strftime("%H:%M:%S"), f"token refused for account {j + 1}: {m['err']};"
+              f" paused {m['until'] - time.time():.0f} s", flush=True)
+        return m["err"]
+    _toks[j] = {"base": t.base_uri.rstrip("/") + "/openapi", "key": t.token, "exp": exp}
+    # Kaggle may hand back the token it already issued, with little time left: do not ask for it on every request
+    left = exp - time.time()
+    m.update(until=time.time() + max(30.0, min(left - LAST_SEC, left / 2)), wait=0.0, err="renewed a moment ago")
+    print(time.strftime("%H:%M:%S"), f"minted proxy token (account {j + 1} of {max(1, len(ACCOUNTS))}), expires",
+          t.expiry_time, flush=True)
+    return None
+
+
+def _create_token(api):
+    from kagglesdk import KaggleClient
+    from kagglesdk.models.types.model_proxy_api_service import ApiCreateDefaultModelProxyTokenRequest
+    with KaggleClient(api_token=api) as c:
+        return c.models.model_proxy_api_client.create_default_model_proxy_token(ApiCreateDefaultModelProxyTokenRequest())
 
 
 _REC_LOCK = threading.Lock()
@@ -398,8 +456,15 @@ class H(BaseHTTPRequestHandler):
         use_responses = not os.environ.get("UPSTREAM_BASE") and os.environ.get("RELAY_API", "responses") == "responses"
         send = json.dumps(chat_to_responses(b)).encode() if use_responses else payload
         for attempt in range(6):
-            used = _acct["i"]            # the account this attempt bills (a failure marks only this one spent)
-            base, key = token()
+            give_up = time.time() + MINT_WAIT_SEC
+            while True:
+                try:
+                    used, base, key = token()   # the account this attempt bills (a failure marks only this one spent)
+                    break
+                except MintRefused as e:
+                    if time.time() + e.wait > give_up:
+                        return self._send(503, json.dumps({"error": f"relay: {e}"}).encode())
+                    time.sleep(e.wait + 0.5)
             req = urllib.request.Request(base + ("/responses" if use_responses else "/chat/completions"), data=send,
                                          headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json",
                                                   "User-Agent": "ple-relay/1.0",  # Cloudflare (Groq) blocks urllib's default UA: error 1010
@@ -454,7 +519,10 @@ class H(BaseHTTPRequestHandler):
                 if e.code == 401 and os.environ.get("UPSTREAM_BASE"):
                     return self._send(e.code, data)
                 if e.code == 401:
-                    _tok["exp"] = 0          # force re-mint and retry
+                    with _lock:              # refused before its expiry: drop it (once) and mint again
+                        if (_toks.get(used) or {}).get("key") == key:
+                            _toks.pop(used, None)
+                            _mint.pop(used, None)
                     continue
                 if not os.environ.get("UPSTREAM_BASE") and len(ACCOUNTS) > 1 and quota_spent(e.code, data):
                     # what the upstream said (no secret in it): a day quota and a per-minute cap read alike here
@@ -478,6 +546,9 @@ if __name__ == "__main__":
     ap.add_argument("--port", type=int, default=8001)
     ap.add_argument("--host", default="127.0.0.1")
     a = ap.parse_args()
-    token()
+    try:
+        token()
+    except MintRefused as e:
+        print(time.strftime("%H:%M:%S"), "start without a token:", e, flush=True)   # the first request waits for one
     print(f"relay on {a.host}:{a.port}", flush=True)
     ThreadingHTTPServer((a.host, a.port), H).serve_forever()
