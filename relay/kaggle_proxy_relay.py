@@ -24,6 +24,14 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 ALIASES = {"gpt-oss-120b": "openai/gpt-oss-120b", "gpt-oss:120b": "openai/gpt-oss-120b"}
+# Gemini models the Kaggle proxy itself serves (checked 12-29): the second model of the cross-model runs. The runner sends every
+# gemini-* name to the Gemini API, whose free tier is too small for one task, so for these names the relay stays on the Kaggle proxy.
+PROXY_GEMINI = ("gemini-3-flash-preview", "gemini-3.1-flash-lite", "gemini-3.6-flash")
+ALIASES.update({m: "google/" + m for m in PROXY_GEMINI})
+if os.environ.get("MODEL") in PROXY_GEMINI and "generativelanguage.googleapis.com" in os.environ.get("UPSTREAM_BASE", ""):
+    for _k in ("UPSTREAM_BASE", "UPSTREAM_KEY"):
+        os.environ.pop(_k, None)
+    os.environ["RELAY_API"] = "chat"
 _lock = threading.Lock()
 _toks = {}          # account index -> {"base", "key", "exp"}: kept per account, so a switch back mints nothing
 _mint = {}          # account index -> {"until": no mint before this time, "wait": last pause}
