@@ -11,7 +11,7 @@ _tok = {"key": "", "exp": 0.0}
 
 
 def _account():
-    raw = (os.environ.get("GOOGLE_API_KEY") or "").strip()
+    raw = (os.environ.get("GOOGLE_API_KEY") or "").strip("\ufeff \r\n\t")   # a BOM from a Windows pipe is no part of it
     if not raw.startswith("{"):
         return None
     try:
