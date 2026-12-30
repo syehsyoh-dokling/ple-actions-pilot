@@ -23,6 +23,8 @@ import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+import vertex   # the file beside this one
+
 ALIASES = {"gpt-oss-120b": "openai/gpt-oss-120b", "gpt-oss:120b": "openai/gpt-oss-120b"}
 # Gemini models the Kaggle proxy itself serves (checked 12-29): the second model of the cross-model runs. The runner sends every
 # gemini-* name to the Gemini API, whose free tier is too small for one task, so for these names the relay stays on the Kaggle proxy.
@@ -467,10 +469,18 @@ class H(BaseHTTPRequestHandler):
         # Kaggle proxy: its chat endpoint drops gpt-oss turns whose tool-call header it cannot parse; its Responses
         # endpoint keeps them as reasoning text ending in the call's JSON arguments, which responses_to_chat recovers.
         use_responses = not os.environ.get("UPSTREAM_BASE") and os.environ.get("RELAY_API", "responses") == "responses"
-        send = json.dumps(chat_to_responses(b)).encode() if use_responses else payload
+        on_vertex = vertex.takes(b.get("model"))     # the two models of the runs, when a Google service account is there
+        use_responses = use_responses and not on_vertex
+        send = json.dumps(vertex.body_for(b) if on_vertex else chat_to_responses(b)).encode() if on_vertex or use_responses else payload
         for attempt in range(6):
             give_up = time.time() + MINT_WAIT_SEC
             while True:
+                if on_vertex:
+                    try:
+                        used, base, key = None, vertex.base(), vertex.key()
+                        break
+                    except Exception as e:  # noqa: BLE001
+                        return self._send(502, json.dumps({"error": f"relay: no Google token ({type(e).__name__})"}).encode())
                 try:
                     used, base, key = token()   # the account this attempt bills (a failure marks only this one spent)
                     break
@@ -531,13 +541,19 @@ class H(BaseHTTPRequestHandler):
                     continue
                 if e.code == 401 and os.environ.get("UPSTREAM_BASE"):
                     return self._send(e.code, data)
-                if e.code == 401:
+                if on_vertex:
+                    print(time.strftime("%H:%M:%S"), f"vertex: HTTP {e.code}",
+                          re.sub(rb"\s+", b" ", data[:240]).decode("utf-8", "replace"), flush=True)
+                    if e.code == 401 and attempt < 2:
+                        vertex.drop_key()
+                        continue
+                elif e.code == 401:
                     with _lock:              # refused before its expiry: drop it (once) and mint again
                         if (_toks.get(used) or {}).get("key") == key:
                             _toks.pop(used, None)
                             _mint.pop(used, None)
                     continue
-                if not os.environ.get("UPSTREAM_BASE") and len(ACCOUNTS) > 1 and quota_spent(e.code, data):
+                if not on_vertex and not os.environ.get("UPSTREAM_BASE") and len(ACCOUNTS) > 1 and quota_spent(e.code, data):
                     # what the upstream said (no secret in it): a day quota and a per-minute cap read alike here
                     reason = re.sub(rb"\s+", b" ", data[:240]).decode("utf-8", "replace")
                     print(time.strftime("%H:%M:%S"), f"account {used + 1}: HTTP {e.code} {reason}", flush=True)
@@ -563,5 +579,7 @@ if __name__ == "__main__":
         token()
     except MintRefused as e:
         print(time.strftime("%H:%M:%S"), "start without a token:", e, flush=True)   # the first request waits for one
+    if vertex.ready():
+        print("gpt-oss-120b and Gemini go to Vertex AI", flush=True)
     print(f"relay on {a.host}:{a.port}", flush=True)
     ThreadingHTTPServer((a.host, a.port), H).serve_forever()
