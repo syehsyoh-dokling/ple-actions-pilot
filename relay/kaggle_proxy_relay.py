@@ -518,7 +518,7 @@ class H(BaseHTTPRequestHandler):
                             print(time.strftime("%H:%M:%S"), "recovered a tool call from reasoning text", flush=True)
                         data, ctype = json.dumps(conv).encode(), "application/json"
                     summarize(payload, data)
-                    if small and r.status == 200 and b'"finish_reason": "length"' in data:
+                    if small and r.status == 200 and re.search(rb'"finish_reason":\s*"(?:length|max_tokens)"', data):
                         # cut short by the smaller room: no answer, so that nothing is graded on half a reply
                         return self._send(403, json.dumps({"error": "relay: the smaller output room was not enough"}).encode())
                     # not when the budget ran out (finish "length"): a model that thinks past max tokens does it again,
@@ -564,12 +564,13 @@ class H(BaseHTTPRequestHandler):
                     print(time.strftime("%H:%M:%S"), f"account {used + 1}: HTTP {e.code} {reason}", flush=True)
                     if next_account(used):
                         continue             # same request on the next Kaggle account
-                    room = json.loads(send).get("max_output_tokens") or 0
-                    if use_responses and not small and room > SMALL_ROOM and "claude" in str(b.get("model")).lower():
+                    asked = json.loads(send)     # the room is named differently on the two endpoints
+                    names = [k for k in ("max_output_tokens", "max_completion_tokens", "max_tokens") if (asked.get(k) or 0) > SMALL_ROOM]
+                    if not small and names and "claude" in str(b.get("model")).lower():
                         # the proxy holds back the whole output room asked for, though an answer uses 2-16k of it:
                         # when no account can hold it, the same request goes round once more with less room
                         small = True
-                        send = json.dumps({**json.loads(send), "max_output_tokens": SMALL_ROOM}).encode()
+                        send = json.dumps({**asked, **{k: SMALL_ROOM for k in names}}).encode()
                         with _lock:
                             _acct["spent"].clear()
                         print(time.strftime("%H:%M:%S"), f"asked again with {SMALL_ROOM} tokens of output room", flush=True)
