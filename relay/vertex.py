@@ -25,8 +25,11 @@ ACCOUNT = _account()
 PROJECT = (ACCOUNT or {}).get("project_id") or os.environ.get("VERTEX_PROJECT", "")
 
 
+OFF = os.path.join(os.path.dirname(os.path.abspath(__file__)), "vertex_off")   # while this file is there, nothing goes to Google (nothing billed)
+
+
 def ready() -> bool:
-    return bool(PROJECT and (ACCOUNT or os.environ.get("VERTEX_GCLOUD")))
+    return not os.path.exists(OFF) and bool(PROJECT and (ACCOUNT or os.environ.get("VERTEX_GCLOUD")))
 
 
 def _b64(b: bytes) -> str:
