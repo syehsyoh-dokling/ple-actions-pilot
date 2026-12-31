@@ -46,6 +46,7 @@ LAST_SEC = 45       # keep serving a token until this close to expiry when it ca
 ACCOUNTS = [v for v in [os.environ.get("KAGGLE_API_TOKEN")] + [os.environ.get(f"KAGGLE_API_TOKEN_{i}") for i in range(2, 6)]
             if v and v.strip()]
 RETRY_SPENT_SEC = float(os.environ.get("RETRY_SPENT_SEC", "240"))
+SMALL_ROOM = int(os.environ.get("SMALL_ROOM", "20000"))
 MINT_WAIT_SEC = float(os.environ.get("MINT_WAIT_SEC", "900"))   # how long one request waits for a proxy token
 _acct = {"i": 0, "spent": {}}   # current account index; index -> time its quota ran out
 
@@ -472,7 +473,8 @@ class H(BaseHTTPRequestHandler):
         on_vertex = vertex.takes(b.get("model"))     # the two models of the runs, when a Google service account is there
         use_responses = use_responses and not on_vertex
         send = json.dumps(vertex.body_for(b) if on_vertex else chat_to_responses(b)).encode() if on_vertex or use_responses else payload
-        for attempt in range(6):
+        small = False           # the judge's request asked again with less room reserved (see SMALL_ROOM)
+        for attempt in range(9 if "claude" in str(b.get("model")).lower() else 6):
             give_up = time.time() + MINT_WAIT_SEC
             while True:
                 if on_vertex:
@@ -516,6 +518,9 @@ class H(BaseHTTPRequestHandler):
                             print(time.strftime("%H:%M:%S"), "recovered a tool call from reasoning text", flush=True)
                         data, ctype = json.dumps(conv).encode(), "application/json"
                     summarize(payload, data)
+                    if small and r.status == 200 and b'"finish_reason": "length"' in data:
+                        # cut short by the smaller room: no answer, so that nothing is graded on half a reply
+                        return self._send(403, json.dumps({"error": "relay: the smaller output room was not enough"}).encode())
                     # not when the budget ran out (finish "length"): a model that thinks past max tokens does it again,
                     # and each retry is billed in full (Sonnet 12-01 burned the day quota on 5x 8k-token retries)
                     if r.status == 200 and empty_answer(data) and attempt < 5 and b'"length"' not in data:
@@ -559,6 +564,16 @@ class H(BaseHTTPRequestHandler):
                     print(time.strftime("%H:%M:%S"), f"account {used + 1}: HTTP {e.code} {reason}", flush=True)
                     if next_account(used):
                         continue             # same request on the next Kaggle account
+                    room = json.loads(send).get("max_output_tokens") or 0
+                    if use_responses and not small and room > SMALL_ROOM and "claude" in str(b.get("model")).lower():
+                        # the proxy holds back the whole output room asked for, though an answer uses 2-16k of it:
+                        # when no account can hold it, the same request goes round once more with less room
+                        small = True
+                        send = json.dumps({**json.loads(send), "max_output_tokens": SMALL_ROOM}).encode()
+                        with _lock:
+                            _acct["spent"].clear()
+                        print(time.strftime("%H:%M:%S"), f"asked again with {SMALL_ROOM} tokens of output room", flush=True)
+                        continue
                 if e.code in (429, 500, 502, 503, 504) and attempt < 5:
                     time.sleep(10 * (attempt + 1))
                     continue
