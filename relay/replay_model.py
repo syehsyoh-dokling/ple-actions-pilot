@@ -2,11 +2,11 @@
 
 Each request is matched by its message signature (replay_sig.py) to an unused recorded call; the recorded answer is
 sent back, so the harness re-runs the same conversation against the real task container in minutes and at no model
-cost. When the harness sends something the recording never saw (the point where a harness change takes effect), the
-replay has DIVERGED and --after decides what happens next:
+cost. Every call is matched on its own. One the recording never saw (a question a harness change reworded) is DIVERGED,
+and --after decides who answers it; the calls after it are still matched to the recording:
 
-  stop  answer every later call with a short final text and no tool call (the harness wraps up quickly)
-  live  forward every later call to a live model relay (--live-url), so only the new part costs model time
+  stop  a short final text and no tool call (no model at all; counted, so the size of the change is known)
+  live  the live model relay (--live-url): only the reworded questions cost model time
 
 --inject FILE takes a JSON object {"<call number>": <answer>} to replace chosen answers (call numbers start at 1).
 An answer is a chat.completion message dict, or {"reasoning_only": "<text>"} for a turn whose tool call was lost.
@@ -78,7 +78,7 @@ def answer(body: dict) -> dict:
                 return completion({"role": "assistant", "content": None, "reasoning_content": inj["reasoning_only"]},
                                   "stop")
             return completion(inj, "tool_calls" if inj.get("tool_calls") else "stop")
-        if STATE["diverged"] is None:
+        if True:
             # loose: tool output may differ from the recording (file dates, timings, ordering) without ending the
             # replay; the model's and the harness's own messages must still match exactly
             skip = tool_indexes(body) if ARGS.tools == "loose" else set()
@@ -99,7 +99,8 @@ def answer(body: dict) -> dict:
                        default=None)
             at = first_difference(CALLS[best]["sig"], sig, skip) if best is not None else 0
             role = (body.get("messages") or [{}])[at]["role"] if at is not None and at < len(sig) else "?"
-            STATE["diverged"] = n
+            STATE["diverged"] = STATE["diverged"] or n
+            STATE["unmatched"] = STATE.get("unmatched", 0) + 1
             log(f"DIVERGED at call {n}: first new message is #{at} (role {role}); nearest recorded call "
                 f"{(best or 0) + 1}; {len(CALLS) - len(USED)} recorded calls unused; after={ARGS.after}")
     if ARGS.after == "live":
@@ -111,7 +112,7 @@ def answer(body: dict) -> dict:
             log(f"call {n}: forwarded to live model")
             return json.loads(r.read())
     STATE["stopped"] += 1
-    log(f"call {n}: replay over, sent a final answer")
+    log(f"call {n}: not in the recording, sent a final answer")
     return completion({"role": "assistant", "content": "Replay finished: no further model output is recorded."},
                       "stop")
 
