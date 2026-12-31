@@ -42,10 +42,10 @@ RENEW_SEC = random.uniform(90, 300)
 LAST_SEC = 45       # keep serving a token until this close to expiry when it cannot be renewed
 # Kaggle accounts, in order of use: KAGGLE_API_TOKEN, then KAGGLE_API_TOKEN_2, _3 ... (each has its own daily quota).
 # When the proxy answers 403 "exceeds your quota" the relay moves to the next account; an account spent more than
-# RETRY_SPENT_SEC ago is tried again (its quota may have come back).
+# RETRY_SPENT_SEC ago is tried again (a refusal is free, and the quota comes back bit by bit).
 ACCOUNTS = [v for v in [os.environ.get("KAGGLE_API_TOKEN")] + [os.environ.get(f"KAGGLE_API_TOKEN_{i}") for i in range(2, 6)]
             if v and v.strip()]
-RETRY_SPENT_SEC = float(os.environ.get("RETRY_SPENT_SEC", "3600"))
+RETRY_SPENT_SEC = float(os.environ.get("RETRY_SPENT_SEC", "240"))
 MINT_WAIT_SEC = float(os.environ.get("MINT_WAIT_SEC", "900"))   # how long one request waits for a proxy token
 _acct = {"i": 0, "spent": {}}   # current account index; index -> time its quota ran out
 
