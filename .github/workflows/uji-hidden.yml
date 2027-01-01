@@ -1,0 +1,446 @@
+# Dev eval of the private syehsyoh-harness on free public runners (4 vCPU / 16 GB): one job per task x model, all in
+# parallel. The harness is pulled from the private repo with a read-only deploy key; trial logs are not printed and
+# the run outputs are uploaded encrypted (RESULTS_KEY), so nothing of the harness becomes public.
+name: uji-hidden
+
+on:
+  workflow_dispatch:
+    inputs:
+      tasks:
+        description: "comma-separated made-up task ids (private repo, tools/uji-hidden)"
+        default: "chiller-crane-lift-memo"
+      models:
+        description: "comma-separated models: claude-haiku-5-5 / claude-opus-* (Anthropic API, dev check), gpt-oss-120b, gemini-3.8-flash, gemma-4-26b-a4b-it (Gemini API), gemma-4-26b (Kaggle GPU server), gpt-oss-20b (Kaggle GPU server, Ollama 128k ctx), claude-sonnet-5 (Kaggle proxy, ceiling check only)"
+        default: "gpt-oss-120b"
+      replay_run:
+        description: "replay: id of an earlier harness-eval run whose recorded model calls answer the harness (empty = live model)"
+        default: ""
+      replay_after:
+        description: "replay: what answers once the harness diverges from the recording (stop = no model, live = the real model)"
+        default: "stop"
+      replay_inject:
+        description: 'replay: JSON {"<call number>": <answer>} to replace chosen answers, e.g. {"40": {"reasoning_only": "Now writing script."}}'
+        default: ""
+      fast_dev_test:
+        description: "1 = capped turns (planner 2, worker 35, 1 fix round): a quick smoke test of model behaviour, not a score"
+        default: "0"
+      judge:
+        description: "judge for rubric/checks-judge tasks: claude-* = Anthropic API (the leaderboard judges with claude-opus-5-5); other ids = Kaggle proxy, e.g. anthropic/claude-sonnet-5@default"
+        default: "claude-opus-5-5"
+      regrade_run:
+        description: "regrade: id of an earlier harness-eval run whose artifacts are graded again with the judge above (the harness does not run)"
+        default: ""
+      official:
+        description: "1 = entry run: submission.yaml untouched (google-cloud/gpt-oss-120b via MODEL_PROXY_URL), artifacts merged into one encrypted artifacts/ by the merge job"
+        default: "0"
+      harness_ref:
+        description: "private harness commit to run (empty = default branch); pin it for an official run so every task uses the same tree"
+        default: ""
+      entry:
+        description: "empty = our private harness; a ple-kit sample_submissions name (e.g. minimal) = that baseline, unchanged, for comparison"
+        default: ""
+      grade_pkg:
+        description: "dev measurement: grade an encrypted artifacts/ tgz from the private repo's devgrade/ folder (no harness run); set harness_ref to the commit its manifest names"
+        default: ""
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      tasks: ${{ steps.m.outputs.tasks }}
+      models: ${{ steps.m.outputs.models }}
+    steps:
+      - id: m
+        env:
+          TASKS: ${{ inputs.tasks }}
+          MODELS: ${{ inputs.models }}
+        run: |
+          split() { python3 -c 'import sys,json;print(json.dumps([t.strip() for t in sys.argv[1].split(",") if t.strip()]))' "$1"; }
+          echo "tasks=$(split "$TASKS")" >> "$GITHUB_OUTPUT"
+          echo "models=$(split "$MODELS")" >> "$GITHUB_OUTPUT"
+
+  run:
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      matrix:
+        task: ${{ fromJson(needs.plan.outputs.tasks) }}
+        model: ${{ fromJson(needs.plan.outputs.models) }}
+    name: ${{ matrix.task }} / ${{ matrix.model }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Get the private harness (read-only deploy key)
+        uses: actions/checkout@v4
+        with:
+          repository: syehsyoh-dokling/ple-actions-private
+          ssh-key: ${{ secrets.HARNESS_DEPLOY_KEY }}
+          path: private
+          ref: ${{ inputs.harness_ref }}
+
+      - name: Check official run settings
+        if: inputs.official == '1'
+        env:
+          MODEL: ${{ matrix.model }}
+          FAST_DEV_TEST: ${{ inputs.fast_dev_test }}
+          REPLAY_RUN: ${{ inputs.replay_run }}
+          REGRADE_RUN: ${{ inputs.regrade_run }}
+        run: |
+          grep -q '^model_api: google-cloud/gpt-oss-120b$' private/harness/submission.yaml || { echo "submission.yaml is not google-cloud/gpt-oss-120b"; exit 1; }
+          [ "$MODEL" = "gpt-oss-120b" ] || { echo "official run needs model gpt-oss-120b"; exit 1; }
+          [ "$FAST_DEV_TEST" != "1" ] && [ -z "$REPLAY_RUN" ] && [ -z "$REGRADE_RUN" ] || { echo "official run: no fast/replay/regrade"; exit 1; }
+          echo "harness commit: $(git -C private rev-parse HEAD)"
+
+      - name: Runner
+        # A footing run on 11-30 started with 87 GB free and still failed all 3 attempts with "No space left on
+        # device" while building the task image; the fire-test job beside it was fine. Free the preinstalled SDKs
+        # (~30 GB) on every run, and print the disk at the end (step "Disk after").
+        run: |
+          df -h / | tail -1; nproc; free -g | head -2
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          sudo docker image prune -af > /dev/null 2>&1 || true
+          df -h / | tail -1
+
+      - name: Get the PLE kit (pinned)
+        run: |
+          git clone -q https://github.com/google-research/ple.git ple-kit
+          git -C ple-kit checkout -q 8320f04
+
+      - name: Stage the made-up task
+        env:
+          TASK: ${{ matrix.task }}
+        run: |
+          git -C private fetch -q --depth 1 origin main
+          mkdir -p "$RUNNER_TEMP/hidden" "$RUNNER_TEMP/hidden_tasks"
+          git -C private archive FETCH_HEAD tools/uji-hidden | tar -xf - -C "$RUNNER_TEMP/hidden"
+          python3 "$RUNNER_TEMP/hidden/tools/uji-hidden/stage.py" ple-kit "$RUNNER_TEMP/hidden_tasks" "$TASK"
+          rm -rf "$RUNNER_TEMP/hidden"
+
+      - uses: astral-sh/setup-uv@v6
+
+      - name: Install Harbor
+        run: uv tool install harbor==0.20.0 --with websockets
+
+      # Build cache: the kit's task download + harness bundle (~/.cache/plebench) and the images it builds (builder,
+      # task). Encrypted with RESULTS_KEY because this repo is public and the bundle holds the private harness.
+      - name: Restore build cache
+        id: bcache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/bcache
+          key: ple-hidden-v1-${{ matrix.task }}-${{ hashFiles('private/harness/**') }}
+          restore-keys: ple-hidden-v1-${{ matrix.task }}-
+
+      - name: Load build cache
+        env:
+          RESULTS_KEY: ${{ secrets.RESULTS_KEY }}
+        run: |
+          docker images -q --no-trunc | sort -u > "$RUNNER_TEMP/images-before.txt"
+          B="$RUNNER_TEMP/bcache"
+          if [ -f "$B/plebench.tar.zst.enc" ]; then
+            start=$(date +%s)
+            openssl enc -d -aes-256-cbc -pbkdf2 -pass env:RESULTS_KEY -in "$B/plebench.tar.zst.enc" | zstd -dq | tar -xf - -C "$HOME"
+            openssl enc -d -aes-256-cbc -pbkdf2 -pass env:RESULTS_KEY -in "$B/images.tar.zst.enc" | zstd -dq | docker load -q
+            echo "build cache loaded in $(( $(date +%s) - start )) s"
+          else
+            echo "no build cache yet"
+          fi
+
+      - name: Start model relay and gate
+        env:
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+          KAGGLE_API_TOKEN_2: ${{ secrets.KAGGLE_API_TOKEN_2 }}   # second account: the relay moves to it when the first one's quota is spent
+          KAGGLE_API_TOKEN_3: ${{ secrets.KAGGLE_API_TOKEN_3 }}   # third account (dessy): used when the first two are spent
+          GOOGLE_API_KEY: ${{ secrets.GOOGLE_API_KEY }}
+          PLE_GATE_KEY: ${{ secrets.PLE_GATE_KEY }}
+          GEMMA_BASE_URL: ${{ secrets.GEMMA_BASE_URL }}
+          OSS20B_BASE_URL: ${{ secrets.OSS20B_BASE_URL }}   # ngrok domain 2 -> sitifitriah/ple-gptoss20b-server
+          MODEL: ${{ matrix.model }}
+          TASK: ${{ matrix.task }}
+          RESULTS_KEY: ${{ secrets.RESULTS_KEY }}
+          GH_TOKEN: ${{ github.token }}
+          REPLAY_RUN: ${{ inputs.replay_run }}
+          REPLAY_AFTER: ${{ inputs.replay_after }}
+          REPLAY_INJECT: ${{ inputs.replay_inject }}
+          REGRADE_RUN: ${{ inputs.regrade_run }}
+          GRADE_PKG: ${{ inputs.grade_pkg }}
+          JUDGE: ${{ inputs.judge }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          ANTHROPIC_WORKSPACE_ID: ${{ secrets.ANTHROPIC_WORKSPACE_ID }}
+        run: |
+          SERVED="$MODEL"
+          RELAY_PORT=8001
+          if [ -n "$REPLAY_RUN" ]; then
+            # model calls recorded by an earlier run of this task and model (inside its encrypted outputs)
+            mkdir -p "$RUNNER_TEMP/prev"
+            gh run download "$REPLAY_RUN" -R "$GITHUB_REPOSITORY" -n "enc-$TASK-$MODEL" -D "$RUNNER_TEMP/prev"
+            openssl enc -d -aes-256-cbc -pbkdf2 -pass env:RESULTS_KEY -in "$RUNNER_TEMP/prev/results.tgz.enc" \
+              | tar -xzf - -C "$RUNNER_TEMP/prev" --wildcards '*/model_calls.jsonl'
+            REC=$(find "$RUNNER_TEMP/prev" -name model_calls.jsonl | head -1)
+            [ -n "$REC" ] || { echo "run $REPLAY_RUN has no recorded model calls"; exit 1; }
+            mv "$REC" "$RUNNER_TEMP/prev/model_calls.jsonl"
+            echo "recorded calls: $(wc -l < "$RUNNER_TEMP/prev/model_calls.jsonl")"
+            RELAY_PORT=8002
+            if [ -n "$REPLAY_INJECT" ]; then printf '%s' "$REPLAY_INJECT"; else echo '{}'; fi > "$RUNNER_TEMP/inject.json"
+            python3 -c 'import json,sys;json.load(open(sys.argv[1]))' "$RUNNER_TEMP/inject.json"
+          fi
+          case "$MODEL" in
+            gpt-oss-120b) ;;                                   # Kaggle Model Proxy (Responses bridge)
+            claude-sonnet-5)                                   # Kaggle Model Proxy chat API: a strong-model ceiling check
+              SERVED="anthropic/claude-sonnet-5@default"; export RELAY_API=chat ;;   # (~$2/M in, $10/M out)
+            gemma-4-26b)                                       # Ollama gemma4:26b (Q4) on a Kaggle T4x2 notebook, via ngrok
+              export UPSTREAM_BASE="$GEMMA_BASE_URL" UPSTREAM_KEY="$PLE_GATE_KEY"; SERVED="gemma4:26b" ;;
+            gpt-oss-20b)                                       # Ollama gpt-oss:20b on a Kaggle T4x2 notebook, via ngrok;
+              # no submission.yaml overrides: the harness treats it exactly like gpt-oss-120b (effort, output, caps)
+              export UPSTREAM_BASE="$OSS20B_BASE_URL" UPSTREAM_KEY="$PLE_GATE_KEY"; SERVED="gpt-oss:20b" ;;
+            gemini-*|gemma-*) export UPSTREAM_BASE=https://generativelanguage.googleapis.com/v1beta/openai UPSTREAM_KEY="$GOOGLE_API_KEY" ;;
+            claude-haiku-*|claude-opus-*)                      # Anthropic API (OpenAI-compatible endpoint): a dev check
+              [ -n "$ANTHROPIC_API_KEY" ] || { echo "no ANTHROPIC_API_KEY secret"; exit 1; }   # that the harness works
+              UPSTREAM_HEADERS=$(python3 -c 'import json,os;print(json.dumps({"anthropic-workspace-id": os.environ["ANTHROPIC_WORKSPACE_ID"]}) if os.environ.get("ANTHROPIC_WORKSPACE_ID") else "{}")')
+              export UPSTREAM_BASE=https://api.anthropic.com/v1 UPSTREAM_KEY="$ANTHROPIC_API_KEY" UPSTREAM_HEADERS ;;
+            *) echo "unknown model $MODEL"; exit 1 ;;
+          esac
+          echo "SERVED=$SERVED" >> "$GITHUB_ENV"
+          GK=$(python3 -c 'import secrets;print(secrets.token_hex(24))')
+          echo "::add-mask::$GK"
+          umask 077
+          echo "MODEL_API_KEY=$GK" > "$RUNNER_TEMP/gate.env"
+          echo "MODEL_SERVER=127.0.0.1:8001" >> "$RUNNER_TEMP/gate.env"
+          if [ -z "$REPLAY_RUN" ] || [ "$REPLAY_AFTER" = "live" ]; then
+            mkdir -p "$GITHUB_WORKSPACE/rec"   # encrypted with the outputs even when the job is cancelled
+            RELAY_RECORD="$GITHUB_WORKSPACE/rec/model_calls.jsonl" nohup uv run --no-project --with kagglesdk \
+              python relay/kaggle_proxy_relay.py --port $RELAY_PORT > "$RUNNER_TEMP/relay.log" 2>&1 &
+          fi
+          if [ -n "$REPLAY_RUN" ]; then
+            nohup python3 relay/replay_model.py --record "$RUNNER_TEMP/prev/model_calls.jsonl" --port 8001 \
+              --after "$REPLAY_AFTER" --live-url http://127.0.0.1:8002/v1 --inject "$RUNNER_TEMP/inject.json" \
+              > "$RUNNER_TEMP/replay.log" 2>&1 &
+          fi
+          docker run -d --name gate --network host --env-file "$RUNNER_TEMP/gate.env" \
+            -v "$PWD/relay/Caddyfile:/etc/caddy/Caddyfile:ro" caddy:2 caddy run --config /etc/caddy/Caddyfile --adapter caddyfile >/dev/null
+          # judge: its own relay (plain chat API, not recorded) behind its own gate on :8091, so judge calls never reach
+          # the replay server and are never part of a recording
+          JK=$(python3 -c 'import secrets;print(secrets.token_hex(24))')
+          echo "::add-mask::$JK"
+          printf 'MODEL_API_KEY=%s\nMODEL_SERVER=127.0.0.1:8003\nGATE_ADDRESS=:8091\n' "$JK" > "$RUNNER_TEMP/jgate.env"
+          echo "JUDGE_API_KEY=$JK" > "$RUNNER_TEMP/judge.env"
+          if [ -n "$ANTHROPIC_API_KEY" ] && [ "${JUDGE#claude-}" != "$JUDGE" ]; then   # the leaderboard's judge: Claude via Anthropic
+            JH=$(python3 -c 'import json,os;print(json.dumps({"anthropic-workspace-id": os.environ["ANTHROPIC_WORKSPACE_ID"]}) if os.environ.get("ANTHROPIC_WORKSPACE_ID") else "{}")')
+            UPSTREAM_BASE=https://api.anthropic.com/v1 UPSTREAM_KEY="$ANTHROPIC_API_KEY" UPSTREAM_HEADERS="$JH" \
+              nohup python3 relay/kaggle_proxy_relay.py --port 8003 > "$RUNNER_TEMP/judge_relay.log" 2>&1 &
+          else                                                                       # Kaggle proxy model
+            RELAY_API=chat nohup uv run --no-project --with kagglesdk python relay/kaggle_proxy_relay.py --port 8003 \
+              > "$RUNNER_TEMP/judge_relay.log" 2>&1 &
+          fi
+          docker run -d --name jgate --network host --env-file "$RUNNER_TEMP/jgate.env" \
+            -v "$PWD/relay/Caddyfile:/etc/caddy/Caddyfile:ro" caddy:2 caddy run --config /etc/caddy/Caddyfile --adapter caddyfile >/dev/null
+          for i in $(seq 1 90); do
+            r=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8001/v1/models || true)
+            g=$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $GK" http://127.0.0.1:8090/v1/models || true)
+            [ "$r" = "200" ] && [ "$g" = "200" ] && break
+            sleep 2
+          done
+          echo "relay=$r gate=$g after $i tries"
+          for i in $(seq 1 60); do
+            j=$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $JK" http://127.0.0.1:8091/v1/models || true)
+            [ "$j" = "200" ] && break; sleep 2
+          done
+          echo "judge gate=$j"
+          if [ -n "$REPLAY_RUN" ] || [ -n "$REGRADE_RUN" ] || [ -n "$GRADE_PKG" ]; then   # a probe call would not be in the recording
+            [ "$g" = "200" ] && exit 0 || exit 1
+          fi
+          code=$(curl -s -o probe.json -w '%{http_code}' -m 300 -H "Authorization: Bearer $GK" -H 'Content-Type: application/json' \
+            -d "{\"model\":\"$SERVED\",\"messages\":[{\"role\":\"user\",\"content\":\"Reply with the word OK.\"}],\"max_tokens\":2000}" \
+            http://127.0.0.1:8090/v1/chat/completions || true)
+          echo "probe HTTP $code"
+          [ "$code" = "200" ]
+
+      - name: Prepare entry
+        env:
+          MODEL: ${{ matrix.model }}
+          FAST_DEV_TEST: ${{ inputs.fast_dev_test }}
+          OFFICIAL: ${{ inputs.official }}
+          ENTRY: ${{ inputs.entry }}
+        run: |
+          if [ -n "$ENTRY" ]; then   # a kit baseline (no engines, no canon) as shipped, model swapped below
+            [ "$OFFICIAL" = "1" ] && { echo "official run needs our harness"; exit 1; }
+            cp -r "ple-kit/sample_submissions/$ENTRY" "$RUNNER_TEMP/entry"
+          else
+            cp -r private/harness "$RUNNER_TEMP/entry"
+          fi
+          cd "$RUNNER_TEMP/entry"
+          if [ "$OFFICIAL" = "1" ]; then   # the entry exactly as it will be submitted: its manifest records this tree
+            grep -E '^(name|model_api|env):|^  [A-Z_]+:' submission.yaml
+            git init -q && git add -A && git -c user.name=eval -c user.email=eval@localhost commit -qm entry
+            exit 0
+          fi
+          sed -i "s#^model_api: .*#model_api: openai-compatible/$SERVED#" submission.yaml
+          # openai-compatible needs a model_base_url in the file (kit/models.py); --model-base-url overrides it
+          grep -q '^model_base_url:' submission.yaml || sed -i '/^model_api: /a model_base_url: https://llm.example.org/v1' submission.yaml
+          # Dev-only harness settings reach serve.py only through submission.yaml env: (the kit drops other
+          # --env-file variables; until 12-02 every run.env setting here was ignored). gpt-oss gets none, so dev
+          # runs use the harness defaults exactly as the official run does.
+          EXTRA=""
+          case "$MODEL" in
+            claude-sonnet-5) EXTRA='  REASONING_EFFORT: "low"\n  MAX_OUTPUT_TOKENS: "16000"\n' ;;   # max effort: empty replies
+            gemma-4-26b)     EXTRA='  MODEL_CONTEXT_TOKENS: "65536"\n  MAX_OUTPUT_TOKENS: "8192"\n' ;;  # 64k Ollama slot
+          esac
+          [ "$FAST_DEV_TEST" = "1" ] && EXTRA="$EXTRA"'  FAST_DEV_TEST: "1"\n'
+          if [ -n "$EXTRA" ]; then
+            grep -q '^env:' submission.yaml && { echo "submission.yaml already has env:"; exit 1; }
+            printf 'env:\n%b' "$EXTRA" >> submission.yaml
+          fi
+          grep -E '^(name|model_api|env):|^  [A-Z_]+:' submission.yaml
+          git init -q && git add -A && git -c user.name=eval -c user.email=eval@localhost commit -qm entry
+
+      - name: Run ${{ matrix.task }} with ${{ matrix.model }}
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          MODEL: ${{ matrix.model }}
+          TASK: ${{ matrix.task }}
+          FAST_DEV_TEST: ${{ inputs.fast_dev_test }}
+          JUDGE: ${{ inputs.judge }}
+          REGRADE_RUN: ${{ inputs.regrade_run }}
+          GRADE_PKG: ${{ inputs.grade_pkg }}
+          OFFICIAL: ${{ inputs.official }}
+          RESULTS_KEY: ${{ secrets.RESULTS_KEY }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          umask 077
+          MB=(--model-base-url http://localhost:8090/v1)
+          if [ "$OFFICIAL" = "1" ]; then
+            # google-cloud/gpt-oss-120b reached through a local proxy serving the google-cloud names (docs/models.md):
+            # gate :8090 -> relay -> Kaggle Model Proxy openai/gpt-oss-120b
+            sed -n 's/^MODEL_API_KEY=/MODEL_PROXY_KEY=/p' "$RUNNER_TEMP/gate.env" > "$RUNNER_TEMP/run.env"
+            echo "MODEL_PROXY_URL=http://localhost:8090" >> "$RUNNER_TEMP/run.env"
+            MB=()
+          else
+            grep '^MODEL_API_KEY=' "$RUNNER_TEMP/gate.env" > "$RUNNER_TEMP/run.env"
+          fi
+          cat "$RUNNER_TEMP/judge.env" >> "$RUNNER_TEMP/run.env"
+          echo "JUDGE_BASE_URL=http://localhost:8091/v1" >> "$RUNNER_TEMP/run.env"
+          echo "JUDGE_MODEL=$JUDGE" >> "$RUNNER_TEMP/run.env"
+          ART=()
+          if [ -n "$REGRADE_RUN" ]; then              # grade the artifacts of an earlier run; the harness does not run
+            mkdir -p "$RUNNER_TEMP/rg"
+            gh run download "$REGRADE_RUN" -R "$GITHUB_REPOSITORY" -n "enc-$TASK-$MODEL" -D "$RUNNER_TEMP/rg"
+            openssl enc -d -aes-256-cbc -pbkdf2 -pass env:RESULTS_KEY -in "$RUNNER_TEMP/rg/results.tgz.enc" \
+              | tar -xzf - -C "$RUNNER_TEMP/rg" out
+            # a task whose judge grading failed was never exported to artifacts/: grade its run again from the
+            # deliverables its harness left (eval/run.py --regrade <run dir>); otherwise grade the exported artifacts/
+            if python3 -c 'import json,sys; t=json.load(open(sys.argv[1]))["tasks"]; sys.exit(0 if any(r.get("kind")=="grader failed" for r in t) else 1)' "$RUNNER_TEMP/rg/out/results.json" 2>/dev/null; then
+              rm -rf "$GITHUB_WORKSPACE/out"; cp -r "$RUNNER_TEMP/rg/out" "$GITHUB_WORKSPACE/out"
+              ART=(--regrade "$GITHUB_WORKSPACE/out")
+            else
+              rm -rf "$RUNNER_TEMP/entry/artifacts"; cp -r "$RUNNER_TEMP/rg/out/artifacts" "$RUNNER_TEMP/entry/artifacts"
+              ART=(--artifacts "$RUNNER_TEMP/entry" --tasks "$TASK" --out "$GITHUB_WORKSPACE/out")
+            fi
+            echo "regrade mode: ${ART[0]}"
+          fi
+          if [ -n "$GRADE_PKG" ]; then                # grade a prepared artifacts/ package; the harness does not run
+            mkdir -p "$RUNNER_TEMP/gp"
+            # devgrade/ lives on the private repo's main branch; the checkout is at harness_ref (the manifest's tree)
+            git -C "$GITHUB_WORKSPACE/private" fetch -q --depth 1 origin main
+            git -C "$GITHUB_WORKSPACE/private" show "FETCH_HEAD:devgrade/$GRADE_PKG" > "$RUNNER_TEMP/gp/pkg.enc"
+            openssl enc -d -aes-256-cbc -pbkdf2 -pass env:RESULTS_KEY -in "$RUNNER_TEMP/gp/pkg.enc" \
+              | tar -xzf - -C "$RUNNER_TEMP/gp"
+            rm -rf "$RUNNER_TEMP/entry/artifacts"; cp -r "$RUNNER_TEMP/gp/artifacts" "$RUNNER_TEMP/entry/artifacts"
+            ART=(--artifacts "$RUNNER_TEMP/entry" --tasks "$TASK" --out "$GITHUB_WORKSPACE/out")
+            echo "grade package mode: $GRADE_PKG"
+          fi
+          echo "HF_TOKEN=$HF_TOKEN" >> "$RUNNER_TEMP/run.env"
+          # Harness settings do NOT go here: the kit passes only model variables from --env-file to the serve container
+          # (kit/check.py runtime()). They are written to the entry's submission.yaml env: in "Prepare entry".
+          cd ple-kit
+          start=$(date +%s)
+          if [ ${#ART[@]} -gt 0 ]; then                # regrade_run or grade_pkg: grading only, the harness does not run
+            uv run python eval/run.py "${ART[@]}" --env-file "$RUNNER_TEMP/run.env" \
+              > "$RUNNER_TEMP/eval.log" 2>&1 || echo "eval/run.py exit $?"
+          else
+            uv run python eval/run.py "$RUNNER_TEMP/entry" --env-file "$RUNNER_TEMP/run.env" \
+              "${MB[@]}" --tasks-dir "$RUNNER_TEMP/hidden_tasks" --tasks "$TASK" --out "$GITHUB_WORKSPACE/out" --no-export \
+              > "$RUNNER_TEMP/eval.log" 2>&1 || echo "eval/run.py exit $?"
+          fi
+          grep -iE "judged by|judge" "$RUNNER_TEMP/eval.log" | grep -v -i key | cut -c1-200 | head -3
+          echo "wall seconds: $(( $(date +%s) - start ))"
+          # public log: the score table and totals only
+          grep -E '^(task  |[a-z0-9-]+ +[0-9.]+ +)|mean|warning: [0-9]' "$RUNNER_TEMP/eval.log" | cut -c1-200 | head -20
+          python3 - "$GITHUB_WORKSPACE/out" <<'PY'
+          import json, pathlib, sys
+          for f in pathlib.Path(sys.argv[1]).glob("attempt*/jobs/*/*__*/result.json"):
+              d = json.loads(f.read_text())
+              ar = d.get("agent_result") or {}
+              print(f.parts[-4], "in", ar.get("n_input_tokens"), "out", ar.get("n_output_tokens"),
+                    "exception", (d.get("exception_info") or {}).get("exception_type"))
+              from datetime import datetime
+              def secs(k):
+                  v = d.get(k) or {}
+                  try:
+                      return round((datetime.fromisoformat(v["finished_at"].rstrip("Z")) -
+                                    datetime.fromisoformat(v["started_at"].rstrip("Z"))).total_seconds())
+                  except (KeyError, TypeError, ValueError):
+                      return None
+              print("phase seconds:", {k: secs(k) for k in ("environment_setup", "agent_setup", "agent_execution", "verifier")})
+          PY
+          echo "== relay events"; grep -v -e "^shape" -e "minted" "$RUNNER_TEMP/relay.log" 2>/dev/null | sed -E 's/^[0-9:]+ //' | sort | uniq -c | sort -rn | head -10
+          if [ -f "$RUNNER_TEMP/replay.log" ]; then
+            echo "== replay"; grep -E "DIVERGED|replay of" "$RUNNER_TEMP/replay.log" | cut -c1-200
+            curl -s http://127.0.0.1:8001/replay/state; echo
+          fi
+          mkdir -p "$GITHUB_WORKSPACE/out"   # keep eval.log even when eval/run.py fails before it makes out/
+          for f in eval.log relay.log replay.log judge_relay.log; do
+            if [ -f "$RUNNER_TEMP/$f" ]; then cp "$RUNNER_TEMP/$f" "$GITHUB_WORKSPACE/out/" || true; fi
+          done
+          pkill -f kaggle_proxy_relay || true; pkill -f replay_model || true
+
+      - name: Disk after
+        if: always()
+        run: df -h / | tail -1; sudo docker system df || true; sudo du -xsh /var/lib/docker /home/runner/work /tmp 2>/dev/null || true
+
+      - name: Encrypt outputs
+        if: always()
+        env:
+          RESULTS_KEY: ${{ secrets.RESULTS_KEY }}
+        run: |
+          [ -d out ] || mkdir out
+          [ -d rec ] || mkdir rec
+          cp "$RUNNER_TEMP/relay.log" "$RUNNER_TEMP/replay.log" rec/ 2>/dev/null || true
+          tar -czf - out rec | openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:RESULTS_KEY -out results.tgz.enc
+          ls -l results.tgz.enc
+
+      - name: Upload encrypted outputs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: enc-${{ matrix.task }}-${{ matrix.model }}
+          path: results.tgz.enc
+
+      - name: Pack build cache
+        id: pack
+        if: always() && steps.bcache.outputs.cache-hit != 'true'
+        env:
+          RESULTS_KEY: ${{ secrets.RESULTS_KEY }}
+        run: |
+          B="$RUNNER_TEMP/bcache"; rm -rf "$B"; mkdir -p "$B"
+          imgs=$(docker images --no-trunc --format '{{.ID}} {{.Repository}}:{{.Tag}}' | grep -v -e ' caddy:' -e '<none>' \
+                 | grep -v -F -f "$RUNNER_TEMP/images-before.txt" | cut -d' ' -f2 | sort -u | tr '\n' ' ')
+          echo "images to cache: $imgs"
+          if [ -z "$imgs" ] || [ ! -d "$HOME/.cache/plebench" ]; then echo "nothing to cache"; exit 0; fi
+          docker save $imgs | zstd -q -T0 -3 | openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:RESULTS_KEY -out "$B/images.tar.zst.enc"
+          tar -C "$HOME" -cf - .cache/plebench | zstd -q -T0 -3 | openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:RESULTS_KEY -out "$B/plebench.tar.zst.enc"
+          ls -l "$B"; echo "ok=1" >> "$GITHUB_OUTPUT"
+
+      - name: Save build cache
+        if: always() && steps.pack.outputs.ok == '1'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/bcache
+          key: ple-hidden-v1-${{ matrix.task }}-${{ hashFiles('private/harness/**') }}
+          retention-days: 7
+
