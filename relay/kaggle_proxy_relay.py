@@ -40,10 +40,10 @@ _mint = {}          # account index -> {"until": no mint before this time, "wait
 # renew this long before expiry; random, since Kaggle hands every parallel job the same token (same expiry)
 RENEW_SEC = random.uniform(90, 300)
 LAST_SEC = 45       # keep serving a token until this close to expiry when it cannot be renewed
-# Kaggle accounts, in order of use: KAGGLE_API_TOKEN, then KAGGLE_API_TOKEN_2, _3 ... (each has its own daily quota).
+# Kaggle accounts, in order of use: KAGGLE_API_TOKEN, then _3, _2, _4, _5 (each has its own daily quota); one without a secret is left out.
 # When the proxy answers 403 "exceeds your quota" the relay moves to the next account; an account spent more than
 # RETRY_SPENT_SEC ago is tried again (a refusal is free, and the quota comes back bit by bit).
-ACCOUNTS = [v for v in [os.environ.get("KAGGLE_API_TOKEN")] + [os.environ.get(f"KAGGLE_API_TOKEN_{i}") for i in range(2, 6)]
+ACCOUNTS = [v for v in [os.environ.get("KAGGLE_API_TOKEN")] + [os.environ.get(f"KAGGLE_API_TOKEN_{i}") for i in (3, 2, 4, 5)]
             if v and v.strip()]
 RETRY_SPENT_SEC = float(os.environ.get("RETRY_SPENT_SEC", "240"))
 SMALL_ROOM = int(os.environ.get("SMALL_ROOM", "20000"))
